@@ -1,0 +1,83 @@
+[project]
+name = "onvision-backend"
+version = "0.1.0"
+description = "OnVision backend (FastAPI) - NVR 연동, 비전 AI 엔진, 구역/임계값/이벤트 처리"
+requires-python = ">=3.11"
+dependencies = [
+    "alembic>=1.19.0",
+    "cryptography>=42.0.0",
+    "fastapi>=0.115.0",
+    "httpx2>=2.0.0",
+    "lap>=0.5.13",
+    "numpy>=2.4.6",
+    "onnx==1.17.0",
+    "onnxruntime-gpu==1.23.2",
+    "opencv-python>=5.0.0.93",
+    "paddleocr>=3",
+    "paddlepaddle>=3.3.1",
+    "psycopg[binary]>=3.3.4",
+    "pydantic-settings>=2.14.2",
+    "scipy>=1.17.1",
+    "shapely>=2.1.2",
+    "sqlalchemy>=2.0.51",
+    "torch>=2.11.0",
+    "ultralytics>=8.4.115",
+    "uvicorn[standard]>=0.30.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.6.0",
+]
+
+[tool.pytest.ini_options]
+# backend/ 자체가 패키지로 설치되지 않는 "virtual" 프로젝트라, `app` 모듈을 임포트할 수
+# 있도록 rootdir(backend/)를 sys.path에 추가한다. `cd backend && uv run pytest`처럼
+# backend/를 cwd로 실행하는 것을 전제로 함.
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+exclude = [".venv", "__pycache__"]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "F",   # pyflakes
+    "I",   # isort
+    "UP",  # pyupgrade
+    "B",   # flake8-bugbear
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Alembic 리비전은 DB 설계서의 DDL 원문(긴 한글 COMMENT 포함)을 그대로 옮긴
+# 원시 SQL 블록이라 줄 길이 제한을 적용하지 않는다.
+"alembic/versions/*.py" = ["E501"]
+
+# byte_tracker.py, kalman_filter.py는 ultralytics 원본 라이브러리 코드를
+# 그대로 옮겨온 것이라(app/vision_ai/pipelines/general_camera/utils/), 원본의
+# 긴 docstring이나 zip() strict= 누락 등은 우리 스타일 규칙 대상이 아니다.
+"app/vision_ai/pipelines/general_camera/utils/byte_tracker.py" = ["E501", "B905", "B008"]
+"app/vision_ai/pipelines/general_camera/utils/kalman_filter.py" = ["E501"]
+"app/vision_ai/pipelines/general_camera/utils/ops.py" = ["B905"]
+"app/main.py" = ["E402"]
+
+[tool.ruff.lint.flake8-bugbear]
+# FastAPI의 `Depends(...)`/`Query(...)` 등은 인자 기본값에 함수 호출을 쓰는 것이
+# 정상적인(오히려 권장되는) 패턴이라, B008(가변 기본값 호출 경고) 대상에서 제외한다.
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Query"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"

@@ -1,0 +1,47 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+
+# --- 가상환경 (uv) ---
+.venv/
+venv/
+
+# --- 환경변수 ---
+.env
+.env.*
+!.env.example
+
+# --- uv ---
+uv.lock.bak
+
+# --- 테스트/커버리지 ---
+.pytest_cache/
+.coverage
+htmlcov/
+.ruff_cache/
+
+# --- IDE / OS ---
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# --- Docker ---
+*.log
+
+# --- 비전 AI 모델 아티팩트 (용량이 커서 Git LFS/별도 저장소 사용 예정) ---
+backend/app/vision_ai/models/*
+!backend/app/vision_ai/models/.gitkeep
+
+# --- 카메라별 캘리브레이션 데이터 (현장 설치 데이터, .env와 동일 성격) ---
+backend/app/vision_ai/pipelines/general_camera/calibration/data/
+*.preview.jpg
+
+# --- 로컬 점검용 스크립트(NVR 라이브 조회/녹화 등, 커밋 대상 아님) ---
+# 폴더명을 scripts/가 아니라 local_scripts/로 둔 이유: 다른 작업자가 커밋용
+# scripts/ 폴더를 새로 만들 수 있어서, 그것까지 같이 무시되지 않도록 구분함.
+backend/local_scripts/

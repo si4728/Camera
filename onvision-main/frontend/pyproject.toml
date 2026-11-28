@@ -1,0 +1,38 @@
+[project]
+name = "onvision-frontend"
+version = "0.1.0"
+description = "OnVision frontend (Streamlit) - 구역 설정 화면(마크로버용) + 관리자 화면(온브랜딩용)"
+requires-python = ">=3.11"
+dependencies = [
+    "streamlit==1.38.0",
+    "httpx>=0.27.0",
+    "python-dotenv>=1.0.0",
+    "streamlit-drawable-canvas>=0.9.3",
+    "pillow<11",
+    "opencv-python-headless>=5.0.0.93",
+    "numpy>=2.4.6",
+    "shapely>=2.1.2",
+]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.6.0",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+exclude = [".venv", "__pycache__"]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "F",   # pyflakes
+    "I",   # isort
+    "UP",  # pyupgrade
+    "B",   # flake8-bugbear
+]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"

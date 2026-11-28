@@ -1,0 +1,19 @@
+# Detection image storage — 2026-10-05
+
+Implemented local storage through the existing schema-v1 JsonConfigStore. Camera CRUD preserves detection_storage and unrelated root settings. No camera or external interface was started.
+
+The development config `config/cameras.json` has `save_images=true`, `record_links=true`, and all four type flags enabled: ppe, roi_person, forklift, fall. Existing configs without this section default to both storage switches off. Camera list remains empty.
+
+Parameters: annotated=true, jpeg_quality=92, cooldown_seconds=30, minimum_interval_seconds=5, save_on_state_change=true, save_unknown=true, fall_confirmed_only=true. Relative paths resolve against the config directory: ../data/detection_images and ../data/detection_records.db.
+
+The local-file CLI `python -m edge_vision.offline_video --input LOCAL_VIDEO --output NEW_EXPERIMENT_DIRECTORY --config config/cameras.json --full-frame-roi --record-video` loads existing options and connects the recorder without manual code injection. Storage paths are isolated to images/records.db/segments inside the new experiment. Camera URLs/credentials are not copied. --full-frame-roi declares a diagnostic full-frame ROI; omit it to read configured camera ROIs. --record-video only enables this experiment. No operating service was started.
+
+PPE, ROI person, forklift and confirmed Fall observations each receive distinct detection/correlation IDs. Accepted observations from the same frame share one atomically written JPEG. The durable SQLite history limits repeat saves per camera/ROI/track/type, including across restart. State changes respect the five-second minimum. Image and full record storage are independently switchable; image-only mode retains the minimal cooldown ledger.
+
+Event IDs remain null until link_existing_event verifies an existing event against camera, track, type, ROI and time/sequence constraints. No event is invented or emitted. PPE confidence uses actual equipment scores; Fall confidence is explicitly the person detection score, not a calibrated Fall probability.
+
+Image failure is recorded and does not discard a valid video judgment. Database errors surface as last_storage_error. A database failure after writing an image can leave an orphan image; automatic deletion or retention changes are not implemented.
+
+Unknown is a pending_human_review/training_candidate observation, with ground_truth_label=null and alarm_eligible=false. PPE stores per-item reasons; Fall Unknown stores pose/reference reasons and available joint metadata. Both include detection metadata, camera/ROI/track/time, bounding box, actual model descriptor versions, detection/correlation IDs and image reference. Unknown Fall bypasses confirmed-only storage as a review candidate; it cannot link to a confirmed Fall event. No automatic labeling, training-set merge, or training occurs. Both storage switches off still creates no files. Full linkage metadata is persisted only when record_links is enabled; image-only mode retains images and minimal cooldown history.
+
+The original 18-test result preceded Unknown and video recording additions. Final verification: 131 tests passed in 4.522s, with seven network-related tests excluded, recorded in `analysis/local_video_storage_20261005_final3/report.json` and tests.log. The real offline CLI experiment `analysis/offline_cli_snapshot_20261005_final` decoded 24 frames/2 seconds and processed 6 frames with real CPU models: saved 10 records (forklift 1, ROI person 3, PPE 3, Fall Unknown 3), one shared image and one recorded keyframe/23 suppressed frames. All three model hashes and the source config hash remained unchanged. Playback export decoded as 24 frames/2s. This repeated project snapshot has no temporal ground truth; it is not Fall/PPE accuracy validation. A concrete persisted Unknown record is available in that experiment's metadata_example.json.

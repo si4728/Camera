@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-edge-vision-server"
+version = "0.1.0"
+description = "CPU-based AI edge vision server platform"
+requires-python = ">=3.11"
+dependencies = [
+  "numpy>=2.0",
+  "onnxruntime>=1.20",
+  "opencv-python-headless>=4.10",
+]
+
+[project.scripts]
+edge-vision-server = "edge_vision.server:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]

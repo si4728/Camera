@@ -1,0 +1,12 @@
+{
+  "origin": "synthetic offline trace; not recorded camera data or accuracy ground truth",
+  "frames": [
+    {"seconds": 0, "posture": "Falling"},
+    {"seconds": 1, "posture": "Lying"},
+    {"seconds": 2, "posture": "Lying"},
+    {"seconds": 3, "posture": "Lying"},
+    {"seconds": 4, "posture": "Lying"}
+  ],
+  "test_policy": {"lying_seconds": 2, "maximum_gap_seconds": 2},
+  "expected_local_events": ["ppe_not_worn:helmet", "fall_confirmed"]
+}
