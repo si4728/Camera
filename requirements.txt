@@ -46,3 +46,5 @@ ultralytics==8.4.167
 ultralytics-platform==0.1.72
 ultralytics-thop==2.2.1
 urllib3==2.8.0
+
+yt-dlp==2026.11.23

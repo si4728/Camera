@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import threading
+from dataclasses import replace
 from pathlib import Path
 
 from .domain import CameraConfig
@@ -11,7 +12,7 @@ from .detection_storage_config import DetectionStorageConfig
 
 
 SCHEMA_VERSION = 1
-MAX_ACTIVE_CAMERAS = 4
+MAX_ACTIVE_CAMERAS = 6
 
 
 def validate_camera_set(cameras: list[CameraConfig]) -> None:
@@ -54,6 +55,24 @@ class JsonConfigStore:
             document["cameras"]=[camera.to_dict() for camera in cameras]
             self._write_document(document)
 
+    def update_camera_enabled(self, camera_id: str, enabled: bool, *, expected=None) -> CameraConfig:
+        """Change only enabled, preserving concurrent edits to other camera/settings fields."""
+        if type(enabled) is not bool:
+            raise ValueError("enabled must be boolean")
+        with self._lock:
+            document = self._document()
+            entry = next((c for c in document.get("cameras", []) if c.get("id") == camera_id), None)
+            if entry is None:
+                raise KeyError(camera_id)
+            current = CameraConfig.from_dict(entry)
+            if expected is not None and current != expected:
+                raise RuntimeError("camera_configuration_changed")
+            candidate = replace(current, enabled=enabled)
+            entry["enabled"] = enabled
+            validate_camera_set([CameraConfig.from_dict(c) for c in document["cameras"]])
+            self._write_document(document)
+            return candidate
+
     def _document(self):
         if not self.path.exists():return {"schema_version":SCHEMA_VERSION,"cameras":[]}
         document=json.loads(self.path.read_text(encoding="utf-8"))
@@ -86,6 +105,10 @@ class JsonConfigStore:
                 raise ValueError("explicit distance_policy_file is missing or not a file")
             return DistancePolicyStore(policy_path).get(camera_id)
 
+    def load_vehicle_detection(self):
+        from .vehicle_detection import VehicleDetectionConfig
+        with self._lock:return VehicleDetectionConfig(**self._document().get('vehicle_detection',{}))
+
     def load_confidence_policy(self):
         from .confidence_policy import ConfidencePolicy
         with self._lock:return ConfidencePolicy(**self._document().get('confidence_policy',{}))
@@ -105,6 +128,18 @@ class JsonConfigStore:
             value=self._document().get("video_judgment",{}).get("enabled",False)
             if type(value) is not bool:raise ValueError("video judgment enabled must be boolean")
             return value
+
+    def update_video_recording(self,camera_id,**changes):
+        """Atomically update only requested camera fields, preserving file edits."""
+        from .video_recording import VideoRecordingConfig
+        with self._lock:
+            document=self._document()
+            section=document.setdefault("video_recording",{"defaults":{},"cameras":{}})
+            overrides=section.setdefault("cameras",{}).get(camera_id,{})
+            settings=VideoRecordingConfig(**{**section.get("defaults",{}),**overrides,**changes})
+            section["cameras"][camera_id]={**overrides,**changes}
+            self._write_document(document)
+            return settings
 
     def save_video_recording(self,settings,*,camera_id=None):
         with self._lock:

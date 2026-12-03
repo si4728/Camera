@@ -47,7 +47,7 @@ class ConfigTests(unittest.TestCase):
         camera.validate()
         self.assertEqual(camera.stream_url, "http://user:pass@example.test/live.mjpg")
 
-    def test_four_active_cameras_are_allowed_and_fifth_is_rejected_atomically(self):
+    def test_active_camera_limit_is_enforced_atomically(self):
         with tempfile.TemporaryDirectory() as directory:
             store = JsonConfigStore(Path(directory) / "config.json")
             registry = CameraRegistry(store)
@@ -56,13 +56,13 @@ class ConfigTests(unittest.TestCase):
                     f"camera{index}", f"Camera {index}",
                     f"http://example.test/live/video{index}.mjpg",
                 ))
-            self.assertEqual(len(registry.list()), 4)
-            with self.assertRaisesRegex(ValueError, "at most 4 cameras may be enabled"):
+            self.assertEqual(len(registry.list()), MAX_ACTIVE_CAMERAS)
+            with self.assertRaisesRegex(ValueError, f"at most {MAX_ACTIVE_CAMERAS} cameras may be enabled"):
                 registry.upsert(CameraConfig(
-                    "camera5", "Camera 5", "http://example.test/live/video5.mjpg"
+                    "overflow", "Overflow", "http://example.test/live/overflow.mjpg"
                 ))
-            self.assertEqual(len(registry.list()), 4)
-            self.assertEqual(len(CameraRegistry(store).list()), 4)
+            self.assertEqual(len(registry.list()), MAX_ACTIVE_CAMERAS)
+            self.assertEqual(len(CameraRegistry(store).list()), MAX_ACTIVE_CAMERAS)
 
     def test_disabled_spare_camera_does_not_consume_active_channel(self):
         with tempfile.TemporaryDirectory() as directory:

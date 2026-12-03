@@ -121,9 +121,15 @@ class SafetyServiceTests(unittest.TestCase):
                 while results.get("a") is None and time.monotonic()<deadline:time.sleep(.01)
                 self.assertEqual(worker.last_safety_error,"RuntimeError")
                 self.assertIsNotNone(results.get("a"))
+                time.sleep(worker.period)
                 broker.publish(frame(1))
                 deadline=time.monotonic()+2
                 while not store.search() and time.monotonic()<deadline:time.sleep(.01)
+                # Wait for this whole frame's persistence/recovery, rather than
+                # racing REST against the first visible event commit.
+                deadline=time.monotonic()+2
+                while (results.get("a") is None or results.get("a").frame_sequence!=1) and time.monotonic()<deadline:time.sleep(.005)
+                self.assertEqual(results.get("a").frame_sequence,1)
                 with urlopen(f"http://{server.address[0]}:{server.address[1]}/api/v1/events",timeout=2) as response:
                     events=json.load(response)
                 self.assertEqual(len(events),1)

@@ -3,7 +3,8 @@ from __future__ import annotations
 import queue
 import threading
 import time
-from dataclasses import dataclass, replace, asdict
+from dataclasses import dataclass, replace, asdict, field
+from datetime import datetime
 from pathlib import Path
 from typing import Protocol
 
@@ -33,6 +34,9 @@ class DetectionSnapshot:
     model_version: str
     processing_width: int = 0
     processing_height: int = 0
+    source_captured_at: datetime | None = None
+    updated_monotonic: float = field(default_factory=time.monotonic)
+    preview_jpeg: bytes | None = field(default=None,repr=False)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -67,6 +71,9 @@ class DetectionResultStore:
         with self._lock:
             self._values[snapshot.camera_id] = snapshot
 
+    def discard(self,camera_id):
+        with self._lock:self._values.pop(camera_id,None)
+
     def get(self, camera_id: str) -> DetectionSnapshot | None:
         with self._lock:
             return self._values.get(camera_id)
@@ -87,11 +94,15 @@ class YoloXPersonDetector:
         confidence: float = 0.4,
         nms_threshold: float = 0.45,
         input_size: int = 416,
+        class_ids: dict[int,str] | None = None,
     ):
         if not model_path.exists():
             raise FileNotFoundError(model_path)
         if not 0 < confidence <= 1 or not 0 < nms_threshold <= 1:
             raise ValueError("confidence and NMS threshold must be in 0..1")
+        self.class_ids=dict(class_ids) if class_ids is not None else {0:"person"}
+        if not self.class_ids or any(type(k) is not int or not 0<=k<80 or not isinstance(v,str) or not v for k,v in self.class_ids.items()):
+            raise ValueError("valid COCO class IDs and labels required")
         self.model_path = model_path
         self.confidence = confidence
         self.nms_threshold = nms_threshold
@@ -111,7 +122,7 @@ class YoloXPersonDetector:
             input_width=input_size,
             input_height=input_size,
             preprocess_version="yolox-v1",
-            labels=("person",),
+            labels=tuple(self.class_ids.values()),
         )
         self._grids, self._strides = self._make_grids(input_size)
 
@@ -138,35 +149,22 @@ class YoloXPersonDetector:
         predictions = output.copy()
         predictions[:, :2] = (predictions[:, :2] + self._grids) * self._strides
         predictions[:, 2:4] = np.exp(predictions[:, 2:4]) * self._strides
-        scores = predictions[:, 4] * predictions[:, 5]  # COCO class 0 = person
-        keep = scores >= self.confidence
-        if not np.any(keep):
-            return []
-        boxes = predictions[keep, :4]
-        scores = scores[keep]
-        boxes_xyxy = np.empty_like(boxes)
-        boxes_xyxy[:, 0] = boxes[:, 0] - boxes[:, 2] / 2
-        boxes_xyxy[:, 1] = boxes[:, 1] - boxes[:, 3] / 2
-        boxes_xyxy[:, 2] = boxes[:, 0] + boxes[:, 2] / 2
-        boxes_xyxy[:, 3] = boxes[:, 1] + boxes[:, 3] / 2
-        boxes_xyxy /= ratio
-        boxes_xywh = np.concatenate(
-            (boxes_xyxy[:, :2], boxes_xyxy[:, 2:] - boxes_xyxy[:, :2]), axis=1
-        )
-        indices = cv2.dnn.NMSBoxes(
-            boxes_xywh.tolist(),
-            scores.tolist(),
-            self.confidence,
-            self.nms_threshold,
-        )
         detections: list[Detection] = []
-        for index in np.array(indices).reshape(-1):
-            x1, y1, x2, y2 = boxes_xyxy[int(index)]
-            x1, x2 = np.clip([x1 / original_width, x2 / original_width], 0, 1)
-            y1, y2 = np.clip([y1 / original_height, y2 / original_height], 0, 1)
-            if x2 <= x1 or y2 <= y1:
-                continue
-            detections.append(Detection("person", float(scores[int(index)]), BoundingBox(float(x1), float(y1), float(x2), float(y2))))
+        for class_id,class_name in self.class_ids.items():
+            scores=predictions[:,4]*predictions[:,5+class_id]
+            keep=scores>=self.confidence
+            if not np.any(keep):continue
+            boxes=predictions[keep,:4];selected_scores=scores[keep]
+            boxes_xyxy=np.column_stack((boxes[:,0]-boxes[:,2]/2,boxes[:,1]-boxes[:,3]/2,
+                boxes[:,0]+boxes[:,2]/2,boxes[:,1]+boxes[:,3]/2))/ratio
+            boxes_xywh=np.column_stack((boxes_xyxy[:,:2],boxes_xyxy[:,2:]-boxes_xyxy[:,:2]))
+            indices=cv2.dnn.NMSBoxes(boxes_xywh.tolist(),selected_scores.tolist(),self.confidence,self.nms_threshold)
+            for index in np.asarray(indices).reshape(-1):
+                x1,y1,x2,y2=boxes_xyxy[int(index)]
+                x1,x2=np.clip([x1/original_width,x2/original_width],0,1)
+                y1,y2=np.clip([y1/original_height,y2/original_height],0,1)
+                if x2<=x1 or y2<=y1:continue
+                detections.append(Detection(class_name,float(selected_scores[int(index)]),BoundingBox(float(x1),float(y1),float(x2),float(y2))))
         return detections
 
     @staticmethod
@@ -323,8 +321,10 @@ class PersonDetectionWorker:
                 self.results.put(DetectionSnapshot(
                     self.camera_id, frame.sequence, tuple(detections), elapsed,
                     descriptor.model_id, descriptor.version, frame.width, frame.height,
+                    source_captured_at=frame.captured_at,preview_jpeg=frame.payload,
                 ))
             except Exception as exc:
+                self.results.discard(self.camera_id)
                 # Stream health must not be affected by an individual inference failure.
                 if self.judgment_processor is not None:
                     self.judgment_processor.reset_camera(self.camera_id)

@@ -38,6 +38,8 @@ def normalize_stream_url(value: str) -> str:
 class Transport(StrEnum):
     TCP = "tcp"
     UDP = "udp"
+    HTTP = "http"
+    HTTPS = "https"
 
 
 class WorkerState(StrEnum):
@@ -46,6 +48,7 @@ class WorkerState(StrEnum):
     STREAMING = "streaming"
     BACKOFF = "backoff"
     DISABLED = "disabled"
+    AUTH_REQUIRED = "auth_required"
 
 
 @dataclass(slots=True)
@@ -60,17 +63,26 @@ class CameraConfig:
     display_fps: float = 15.0
     ai_width: int = 1280
     ai_height: int = 720
+    youtube_playback_speed: float = 0.25
+    connection: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.stream_url = normalize_stream_url(self.stream_url)
+        self.transport = Transport(self.transport)
 
     def validate(self) -> None:
         if not self.id.strip() or not self.name.strip():
             raise ValueError("camera id and name are required")
         parsed = urlsplit(self.stream_url)
+        from .connection_config import ConnectionPolicy, STREAM_SCHEMES
+        policy = ConnectionPolicy.from_dict(self.connection)
         pending_disabled = not self.enabled and not self.stream_url
-        if not pending_disabled and (parsed.scheme.lower() not in {"rtsp", "http", "https"} or not parsed.hostname):
-            raise ValueError("stream_url must be a valid rtsp://, http:// or https:// URL")
+        managed_without_url = policy.enabled and (policy.onvif_url or policy.candidates) and not self.stream_url
+        if not pending_disabled and not managed_without_url:
+            from .connection_config import validate_url
+            validate_url(self.stream_url, STREAM_SCHEMES)
+        if isinstance(self.youtube_playback_speed,bool) or not isinstance(self.youtube_playback_speed,(int,float)) or not 0.25 <= self.youtube_playback_speed <= 2:
+            raise ValueError("youtube_playback_speed must be between 0.25 and 2")
         if self.connect_timeout_seconds <= 0:
             raise ValueError("connect timeout must be positive")
         if self.ai_fps <= 0 or self.display_fps <= 0:
@@ -86,13 +98,8 @@ class CameraConfig:
 
     @property
     def safe_stream_url(self) -> str:
-        parts = urlsplit(self.stream_url)
-        host = parts.hostname or ""
-        if parts.port:
-            host = f"{host}:{parts.port}"
-        if parts.username:
-            host = f"{parts.username}:***@{host}"
-        return urlunsplit((parts.scheme, host, parts.path, parts.query, parts.fragment))
+        from .connection_config import public_url
+        return public_url(self.stream_url)
 
     def to_dict(self) -> dict[str, Any]:
         result = asdict(self)
@@ -131,3 +138,4 @@ class WorkerHealth:
     reconnects: int
     consecutive_failures: int
     last_error: str | None
+    connection: dict[str, Any] = field(default_factory=dict)

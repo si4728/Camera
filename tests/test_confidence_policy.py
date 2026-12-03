@@ -18,6 +18,60 @@ class ConfidenceTests(unittest.TestCase):
         f,j=sample(t,camera=camera);d=replace(j.objects[0],confidence=score)
         return f,replace(j,objects=(d,),ppe=(),postures=())
 
+    def test_camera_overrides_fallback_and_exact_boundaries(self):
+        policy=ConfidencePolicy(camera_box_min_confidence={'camera5':.50,'camera6':.45})
+        web=WebApplication([],None,confidence_policy=policy)
+        for camera,threshold in [('camera1',.55),('camera5',.50),('camera6',.45)]:
+            for score in (threshold-.00001,threshold):
+                f,j=self.observation(0,score,camera)
+                snap=DetectionSnapshot(camera,0,j.objects,0,'fixture','fixture')
+                self.assertEqual(len(web.visible_detections(snap)),int(score>=threshold))
+            self.assertEqual(web.video_status(camera)['confidence_policy']['effective_box_min_confidence'],threshold)
+        self.assertEqual(policy.event_min_confidence,.70)
+
+    def test_camera_override_validation_and_config_round_trip(self):
+        for overrides in ([],None,{'':.4},{'camera6':True},{'camera6':'0.45'},{'camera6':-.1},{'camera6':.71},{'camera6':float('nan')}):
+            with self.assertRaises(ValueError):ConfidencePolicy(camera_box_min_confidence=overrides)
+        with tempfile.TemporaryDirectory() as directory:
+            store=JsonConfigStore(Path(directory)/'cameras.json')
+            policy=ConfidencePolicy(camera_box_min_confidence={'camera6':.45})
+            store.save_confidence_policy(policy)
+            self.assertEqual(store.load_confidence_policy(),policy)
+            web=WebApplication([],None,config_store=store)
+            self.assertEqual(web.confidence_policy.box_threshold_for('camera6'),.45)
+            store.save_confidence_policy(ConfidencePolicy())
+            self.assertEqual(store.load_confidence_policy().box_threshold_for('camera6'),.55)
+
+    def test_camera_override_applies_to_saved_images_but_not_events(self):
+        policy=ConfidencePolicy(local_events_enabled=True,camera_box_min_confidence={'camera6':.45})
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            recorder=DetectionImageRecorder(DetectionStorageConfig(save_images=True),image_directory=root/'images',record_database=root/'records.db',confidence_policy=policy)
+            events=LocalConfidenceEvents(policy,root/'events.db')
+            for camera,drawn in [('camera6',True),('camera1',False)]:
+                f,j=self.observation(0,.50,camera)
+                from unittest.mock import patch
+                with patch('edge_vision.detection_images.cv2.rectangle',wraps=cv2.rectangle) as rectangle:
+                    recorder._image(f,j)
+                    self.assertEqual(rectangle.called,drawn)
+                self.assertEqual(events.process(f,j),[])
+
+    def test_camera_override_applies_to_event_evidence_annotations(self):
+        from edge_vision.evidence import EventEvidenceStore
+        from edge_vision.events import Event
+        from edge_vision.field_capture import frame_as_jpeg
+        from unittest.mock import patch
+        policy=ConfidencePolicy(camera_box_min_confidence={'camera6':.45})
+        with tempfile.TemporaryDirectory() as directory:
+            evidence=EventEvidenceStore(Path(directory),confidence_policy=policy)
+            for camera,drawn in [('camera6',True),('camera1',False)]:
+                f,j=self.observation(0,.50,camera)
+                f=replace(f,payload=frame_as_jpeg(f),codec='mjpeg')
+                event=Event(camera,camera,'camera','rule','person',f.captured_at,.8,None)
+                with patch('edge_vision.evidence.cv2.rectangle',wraps=cv2.rectangle) as rectangle:
+                    evidence.save(event,f,list(j.objects))
+                    self.assertEqual(rectangle.called,drawn)
+
     def test_exact_display_event_boundaries_keep_raw_predictions(self):
         policy=ConfidencePolicy(local_events_enabled=True)
         with tempfile.TemporaryDirectory() as directory:

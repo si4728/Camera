@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import html
 import json
 import threading
@@ -10,6 +11,9 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
+from .discovery_ui import PANEL_HTML as DISCOVERY_HTML, CSS as DISCOVERY_CSS, JS as DISCOVERY_JS
+from .connection_ui import PANEL_HTML as CONNECTION_HTML, JS as CONNECTION_JS
+from .camera_controls_ui import panel as camera_controls_panel, CSS as CAMERA_CONTROLS_CSS, JS as CAMERA_CONTROLS_JS
 from .domain import CameraConfig
 from .stream import StreamSupervisor
 from .roi_config import JsonRoiStore, MemoryRoiStore, RoiConfig, ROI_SCHEMA_VERSION
@@ -39,7 +43,11 @@ class WebApplication:
         confidence_policy=None,
         labeling_store: LabelingStore | None = None,
         training_manager: IncrementalTrainingManager | None = None,
+        config_store=None,
     ):
+        self.config_store = config_store
+        self.recording_lock = threading.RLock()
+        self.camera_toggle_handler = None
         self.cameras = {camera.id: camera for camera in cameras}
         self.supervisor = supervisor
         self.roi_store = roi_store or MemoryRoiStore()
@@ -47,17 +55,36 @@ class WebApplication:
         self.event_store = event_store
         self.evidence_store = evidence_store
         self.clip_recorder = clip_recorder
-        self.judgment_processors=judgment_processors or {}
-        self.recording_consumers=recording_consumers or {}
+        self.judgment_processors=judgment_processors if judgment_processors is not None else {}
+        self.recording_consumers=recording_consumers if recording_consumers is not None else {}
         from .confidence_policy import ConfidencePolicy
-        self.confidence_policy=confidence_policy or ConfidencePolicy()
+        self.confidence_policy=confidence_policy or (config_store.load_confidence_policy() if config_store is not None else ConfidencePolicy())
         self.labeling_store = labeling_store
         self.training_manager = training_manager
+        from .discovery import VideoDiscovery
+        def discovery_cameras():
+            values = {c.id: c for c in config_store.load_cameras()} if config_store else {}
+            for key, camera in self.cameras.items():
+                values.setdefault(key, camera)
+            return list(values.values())
+        self.discovery = VideoDiscovery(discovery_cameras)
+        from .camera_connect import ConnectionDiagnostics
+        self.connection_diagnostics = ConnectionDiagnostics()
 
-    def visible_detections(self,snapshot):
-        if snapshot is None:return []
+    @staticmethod
+    def preview_lifetime(snapshot):
+        # Allow the next AI result to finish, but bound a stalled pipeline.
+        return min(15.0,max(1.0,snapshot.inference_ms/1000*2))
+
+    def visible_detections(self,snapshot,*,current_frame=None,streaming=True,synchronized=False):
+        if snapshot is None or not streaming:return []
+        lifetime=self.preview_lifetime(snapshot) if synchronized else 1.0
+        if time.monotonic()-snapshot.updated_monotonic>lifetime:return []
+        if not synchronized and current_frame is not None and snapshot.source_captured_at is not None:
+            lag=(current_frame.captured_at-snapshot.source_captured_at).total_seconds()
+            if lag<0 or lag>1.0:return []
         values=snapshot.to_dict()['detections']
-        return [{**v,'confidence':d.confidence} for d,v in zip(snapshot.detections,values) if d.confidence>=self.confidence_policy.box_min_confidence]
+        return [{**v,'confidence':d.confidence} for d,v in zip(snapshot.detections,values) if d.confidence>=self.confidence_policy.box_threshold_for(snapshot.camera_id)]
 
     def video_status(self,camera_id):
         processor=self.judgment_processors.get(camera_id);recorder=self.recording_consumers.get(camera_id)
@@ -65,9 +92,71 @@ class WebApplication:
         return {"judgment":result.to_dict() if result is not None else None,
             "storage_error":processor.last_storage_error if processor is not None else None,
             'event_error':processor.last_event_error if processor is not None else None,
-            'confidence_policy':self.confidence_policy.to_dict(),
+            'confidence_policy':{**self.confidence_policy.to_dict(),'effective_box_min_confidence':self.confidence_policy.box_threshold_for(camera_id)},
             "recording":recorder.status() if recorder is not None else None,
             "evidence_transfer":self.evidence_transfer.status() if getattr(self,'evidence_transfer',None) is not None else None}
+
+    def preview(self,camera_id):
+        if camera_id not in self.cameras:raise KeyError(camera_id)
+        if not self.cameras[camera_id].enabled:raise RuntimeError("camera_disabled")
+        broker=self.supervisor.broker(camera_id)
+        frame=broker.latest()
+        if frame is None:raise RuntimeError("frame not ready")
+        snapshot=self.detection_results.get(camera_id) if self.detection_results is not None else None
+        streaming=any(h.camera_id==camera_id and h.state=='streaming' for h in self.supervisor.health())
+        fresh=snapshot is not None and snapshot.preview_jpeg is not None and streaming and time.monotonic()-snapshot.updated_monotonic<=self.preview_lifetime(snapshot)
+        if fresh and snapshot.source_captured_at is not None:
+            lag=(frame.captured_at-snapshot.source_captured_at).total_seconds()
+            fresh=lag>=0 and snapshot.frame_sequence<=frame.sequence
+        if fresh:
+            payload=snapshot.preview_jpeg
+            sequence=snapshot.frame_sequence
+            width,height=snapshot.processing_width,snapshot.processing_height
+            detections=self.visible_detections(snapshot,streaming=streaming,synchronized=True)
+        else:
+            payload=frame_as_jpeg(frame);sequence=frame.sequence
+            width,height=frame.width,frame.height;detections=[]
+        return {"camera_id":camera_id,"frame_sequence":sequence,"width":width,"height":height,
+            "image_jpeg":base64.b64encode(payload).decode('ascii'),"detections":detections,
+            "synchronized":bool(fresh),
+            "inference_ms":snapshot.inference_ms if fresh else None,
+            "frame_age_seconds":max(0,(frame.captured_at-snapshot.source_captured_at).total_seconds()) if fresh and snapshot.source_captured_at is not None else None}
+
+    def set_recording(self,camera_id,enabled):
+        from dataclasses import replace
+        if camera_id not in self.cameras:raise KeyError(camera_id)
+        if type(enabled) is not bool:raise ValueError("enabled must be boolean")
+        recorder=self.recording_consumers.get(camera_id)
+        if recorder is None or not hasattr(recorder,"set_enabled"):
+            raise RuntimeError("Recording is unavailable for this camera")
+        with self.recording_lock:
+            if not self.cameras[camera_id].enabled:raise RuntimeError("camera_disabled")
+            settings=self.config_store.load_video_recording(camera_id) if self.config_store is not None else None
+            def persist():
+                if self.config_store is not None:
+                    self.config_store.update_video_recording(camera_id,enabled=enabled)
+            recorder.set_enabled(enabled,persist=persist,settings=settings)
+            return recorder.status()
+
+    def set_recording_fps(self,camera_id,fps):
+        if camera_id not in self.cameras:raise KeyError(camera_id)
+        recorder=self.recording_consumers.get(camera_id)
+        if recorder is None:raise RuntimeError("Recording is unavailable")
+        with self.recording_lock:
+            if not self.cameras[camera_id].enabled:raise RuntimeError("camera_disabled")
+            settings=self.config_store.load_video_recording(camera_id) if self.config_store is not None else None
+            def persist(updated):
+                if self.config_store is not None:
+                    self.config_store.update_video_recording(camera_id,nominal_fps=updated.nominal_fps)
+            recorder.set_output_fps(fps,persist=persist,settings=settings)
+            return recorder.status()
+
+    def set_camera_enabled(self,camera_id,enabled):
+        if type(enabled) is not bool:raise ValueError("enabled must be boolean")
+        if camera_id not in self.cameras:raise KeyError(camera_id)
+        if self.camera_toggle_handler is None:raise RuntimeError("live_camera_control_unavailable")
+        with self.recording_lock:
+            return self.camera_toggle_handler(camera_id,enabled)
 
     def handler_type(self) -> type[BaseHTTPRequestHandler]:
         application = self
@@ -85,6 +174,18 @@ class WebApplication:
                 path = urlsplit(self.path).path
                 if path == "/":
                     self._dashboard()
+                elif path == "/api/v1/discovery":
+                    self._json(application.discovery.snapshot())
+                elif path == "/api/v1/discovery/networks":
+                    self._json({"networks": application.discovery.network_provider()})
+                elif path == "/api/v1/onvif/discovery":
+                    self._json(application.connection_diagnostics.snapshot("__onvif_discovery__"))
+                elif path.startswith("/api/v1/cameras/") and path.endswith("/connection"):
+                    camera_id = path.removeprefix("/api/v1/cameras/").removesuffix("/connection").strip("/")
+                    if camera_id not in application.cameras:
+                        self._json({"error": "unknown_camera"}, HTTPStatus.NOT_FOUND)
+                    else:
+                        self._json(application.connection_diagnostics.snapshot(camera_id))
                 elif path == "/api/v1/health":
                     self._json([asdict(item) for item in application.supervisor.health()])
                 elif path == "/api/v1/cameras":
@@ -99,6 +200,11 @@ class WebApplication:
                         }
                         for camera in application.cameras.values()
                     ])
+                elif path.startswith("/api/v1/cameras/") and path.endswith("/preview"):
+                    camera_id=path.removeprefix("/api/v1/cameras/").removesuffix("/preview").strip("/")
+                    try:self._json(application.preview(camera_id))
+                    except KeyError:self._json({"error":"unknown camera"},HTTPStatus.NOT_FOUND)
+                    except (ValueError,RuntimeError):self._json({"error":"preview unavailable"},HTTPStatus.SERVICE_UNAVAILABLE)
                 elif path.startswith("/api/v1/cameras/") and path.endswith("/status"):
                     camera_id = path.removeprefix("/api/v1/cameras/").removesuffix("/status").strip("/")
                     self._camera_status(camera_id)
@@ -144,9 +250,15 @@ class WebApplication:
 
             def do_PUT(self) -> None:
                 path = urlsplit(self.path).path
-                if path.startswith("/api/v1/cameras/") and path.endswith("/rois"):
+                if path.startswith("/api/v1/cameras/") and path.endswith("/enabled"):
+                    camera_id = path.removeprefix("/api/v1/cameras/").removesuffix("/enabled").strip("/")
+                    self._put_camera_enabled(camera_id)
+                elif path.startswith("/api/v1/cameras/") and path.endswith("/rois"):
                     camera_id = path.removeprefix("/api/v1/cameras/").removesuffix("/rois").strip("/")
                     self._put_rois(camera_id)
+                elif path.startswith("/api/v1/cameras/") and path.endswith("/recording"):
+                    camera_id = path.removeprefix("/api/v1/cameras/").removesuffix("/recording").strip("/")
+                    self._put_recording(camera_id)
                 elif path == "/api/v1/labeling/classes":
                     self._put_label_classes()
                 elif path.startswith("/api/v1/labeling/captures/") and path.endswith("/annotations"):
@@ -157,13 +269,94 @@ class WebApplication:
 
             def do_POST(self) -> None:
                 path = urlsplit(self.path).path
-                if path.startswith("/api/v1/cameras/") and path.endswith("/labeling/captures"):
+                if path == "/api/v1/discovery":
+                    self._start_discovery()
+                elif path == "/api/v1/onvif/discovery":
+                    self._connection_action()
+                elif path.startswith("/api/v1/cameras/") and path.endswith("/connection"):
+                    camera_id = path.removeprefix("/api/v1/cameras/").removesuffix("/connection").strip("/")
+                    self._connection_action(camera_id)
+                elif path.startswith("/api/v1/cameras/") and path.endswith("/labeling/captures"):
                     camera_id = path.removeprefix("/api/v1/cameras/").removesuffix("/labeling/captures").strip("/")
                     self._capture_for_labeling(camera_id)
                 elif path == "/api/v1/training/jobs":
                     self._start_training()
                 else:
                     self.send_error(HTTPStatus.NOT_FOUND)
+
+            def _put_camera_enabled(self,camera_id):
+                origin=self.headers.get("Origin")
+                if self.headers.get("Sec-Fetch-Site")=="cross-site" or (origin and urlsplit(origin).netloc!=self.headers.get("Host")):
+                    self._json({"error":"다른 출처에서 카메라를 변경할 수 없습니다."},HTTPStatus.FORBIDDEN)
+                    return
+                try:
+                    length=int(self.headers.get("Content-Length","0"))
+                    if not 0 < length <= 4096:raise ValueError()
+                    body=json.loads(self.rfile.read(length))
+                    if not isinstance(body,dict) or set(body)!={"enabled"} or type(body["enabled"]) is not bool:raise ValueError()
+                    result=application.set_camera_enabled(camera_id,body["enabled"])
+                except KeyError:
+                    self._json({"error":"카메라를 찾을 수 없습니다."},HTTPStatus.NOT_FOUND);return
+                except (ValueError,TypeError):
+                    self._json({"error":"enabled는 true 또는 false여야 하며 카메라 설정이 유효해야 합니다."},HTTPStatus.BAD_REQUEST);return
+                except RuntimeError:
+                    self._json({"error":"카메라 상태를 변경할 수 없습니다. 실행 모드와 설정을 확인하세요."},HTTPStatus.CONFLICT);return
+                except OSError:
+                    self._json({"error":"카메라 설정 저장 또는 적용에 실패했습니다."},HTTPStatus.SERVICE_UNAVAILABLE);return
+                except Exception:
+                    self._json({"error":"카메라 상태 적용에 실패했습니다."},HTTPStatus.INTERNAL_SERVER_ERROR);return
+                self._json(result)
+
+            def _connection_action(self, camera_id=None):
+                origin = self.headers.get("Origin")
+                if self.headers.get("Sec-Fetch-Site") == "cross-site" or (origin and urlsplit(origin).netloc != self.headers.get("Host")):
+                    self._json({"error": "cross_site_request_rejected"}, HTTPStatus.FORBIDDEN)
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < length <= 4096:
+                        raise ValueError()
+                    body = json.loads(self.rfile.read(length))
+                    if not isinstance(body, dict) or set(body) - ({"interface"} if camera_id is None else set()):
+                        raise ValueError()
+                    if camera_id is None:
+                        result = application.connection_diagnostics.start_discovery(body.get("interface", "0.0.0.0"))
+                    else:
+                        result = application.connection_diagnostics.start(application.cameras[camera_id])
+                    self._json(result, HTTPStatus.ACCEPTED)
+                except KeyError:
+                    self._json({"error": "unknown_camera"}, HTTPStatus.NOT_FOUND)
+                except (ValueError, TypeError):
+                    self._json({"error": "invalid_connection_request"}, HTTPStatus.BAD_REQUEST)
+                except RuntimeError:
+                    self._json({"error": "connection_diagnostic_busy"}, HTTPStatus.CONFLICT)
+
+            def _start_discovery(self):
+                origin = self.headers.get('Origin')
+                if self.headers.get('Sec-Fetch-Site') == 'cross-site' or (origin and urlsplit(origin).netloc != self.headers.get('Host')):
+                    self._json({'error': 'Cross-site discovery is not allowed.'}, HTTPStatus.FORBIDDEN)
+                    return
+                try:
+                    length = int(self.headers.get('Content-Length', '0'))
+                    if not 0 < length <= 4096:
+                        raise ValueError('Invalid request size.')
+                    document = json.loads(self.rfile.read(length))
+                    if not isinstance(document, dict):
+                        raise ValueError('A JSON object is required.')
+                    networks = document.get('networks')
+                    if networks is None:
+                        networks = application.discovery.network_provider()
+                    result = application.discovery.start(networks)
+                except RuntimeError as exc:
+                    self._json({'error': str(exc)}, HTTPStatus.CONFLICT)
+                    return
+                except (ValueError, TypeError):
+                    self._json({'error': 'Use private IPv4 CIDRs, /24 or narrower, up to 512 hosts.'}, HTTPStatus.BAD_REQUEST)
+                    return
+                except Exception:
+                    self._json({'error': 'Cannot read discovery configuration or interfaces.'}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                    return
+                self._json(result, HTTPStatus.ACCEPTED)
 
             def _headers(
                 self,
@@ -175,7 +368,7 @@ class WebApplication:
                 self.send_header("Content-Type", content_type)
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self'; style-src 'self'; script-src 'self'")
+                self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' blob:; style-src 'self'; script-src 'self'")
                 if length is not None:
                     self.send_header("Content-Length", str(length))
                 self.end_headers()
@@ -199,6 +392,33 @@ class WebApplication:
                     raise ValueError("request body size is invalid")
                 return json.loads(self.rfile.read(length))
 
+            def _put_recording(self,camera_id):
+                origin=self.headers.get("Origin")
+                if self.headers.get("Sec-Fetch-Site")=="cross-site" or (origin and urlsplit(origin).netloc!=self.headers.get("Host")):
+                    self._json({"error":"Cross-site recording control is not allowed."},HTTPStatus.FORBIDDEN)
+                    return
+                if camera_id not in application.cameras:
+                    self._json({"error":"Unknown camera"},HTTPStatus.NOT_FOUND)
+                    return
+                try:
+                    document=self._request_json()
+                    if not isinstance(document,dict):raise ValueError("JSON object required")
+                    if set(document)=={"nominal_fps"}:
+                        status=application.set_recording_fps(camera_id,document["nominal_fps"])
+                    elif set(document)=={"enabled"} and type(document["enabled"]) is bool:
+                        status=application.set_recording(camera_id,document["enabled"])
+                    else:raise ValueError("Send enabled or nominal_fps")
+                except (ValueError,TypeError) as exc:
+                    self._json({"error":str(exc)},HTTPStatus.BAD_REQUEST)
+                    return
+                except RuntimeError as exc:
+                    self._json({"error":str(exc)},HTTPStatus.CONFLICT)
+                    return
+                except Exception:
+                    self._json({"error":"Could not update recording or save settings."},HTTPStatus.INTERNAL_SERVER_ERROR)
+                    return
+                self._json({"camera_id":camera_id,"recording":status})
+
             def _camera_status(self, camera_id: str) -> None:
                 try:
                     broker = application.supervisor.broker(camera_id)
@@ -220,7 +440,7 @@ class WebApplication:
                     "codec": frame.codec if frame else None,
                     "sequence": frame.sequence if frame else None,
                     "detections": detection_snapshot.to_dict()["detections"] if detection_snapshot else [],
-                    'display_detections':application.visible_detections(detection_snapshot),
+                    'display_detections':application.visible_detections(detection_snapshot,current_frame=frame,streaming=health.state=='streaming' and frame is not None),
                     "inference_ms": detection_snapshot.inference_ms if detection_snapshot else None,
                     "model_version": detection_snapshot.model_version if detection_snapshot else None,
                     "ai_width": application.cameras[camera_id].ai_width,
@@ -273,6 +493,9 @@ class WebApplication:
                 return str(value)
 
             def _snapshot(self, camera_id: str) -> None:
+                if camera_id not in application.cameras or not application.cameras[camera_id].enabled:
+                    self.send_error(HTTPStatus.NOT_FOUND,"camera disabled or unknown")
+                    return
                 try:
                     frame = application.supervisor.broker(camera_id).latest()
                 except KeyError:
@@ -502,6 +725,9 @@ class WebApplication:
                 self.wfile.write(payload)
 
             def _live(self, camera_id: str) -> None:
+                if camera_id not in application.cameras or not application.cameras[camera_id].enabled:
+                    self.send_error(HTTPStatus.NOT_FOUND,"camera disabled or unknown")
+                    return
                 try:
                     broker = application.supervisor.broker(camera_id)
                 except KeyError:
@@ -511,6 +737,7 @@ class WebApplication:
                 last_sequence = -1
                 try:
                     while True:
+                        if not application.cameras[camera_id].enabled:return
                         frame = broker.latest()
                         if frame is None or frame.sequence == last_sequence or frame.codec not in {"mjpeg", "jpeg", "rgb24"}:
                             time.sleep(0.03)
@@ -531,25 +758,35 @@ class WebApplication:
                     return
 
             def _dashboard(self) -> None:
+                # Finite previews carry matching inference images and detections.
+                snapshot_mode=True
                 cards = "".join(
                     f'<section class="camera-card" data-camera-id="{html.escape(camera.id)}">'
                     f'<header><div><span class="status-dot"></span><h2>{html.escape(camera.name)}</h2>'
                     f'<p class="status-text">연결 확인 중</p></div>'
                     f'<button class="fullscreen" type="button">전체화면</button></header>'
-                    f'<div class="video-wrap"><img src="/live/{html.escape(camera.id)}.mjpg" '
+                    f'<div class="camera-preview"><div class="video-wrap"><img src="{("/api/v1/cameras/" + html.escape(camera.id) + "/snapshot") if snapshot_mode else ("/live/" + html.escape(camera.id) + ".mjpg")}" '
+                    f'data-snapshot-mode="{str(snapshot_mode).lower()}" '
                     f'alt="{html.escape(camera.name)} 실시간 영상"><canvas class="roi-canvas"></canvas></div>'
+                    f'<div class="recording-controls"><span class="recording-status" role="status" aria-live="polite">녹화 상태 확인 중</span>'
+                    f'<label>FPS <input class="recording-fps" type="number" min="0.1" max="60" step="0.1" value="30" aria-label="{html.escape(camera.name)} recording FPS" disabled></label>'
+                    f'<button class="recording-fps-save" type="button" disabled>FPS ??</button>'
+                    f'<button class="recording-toggle" type="button" role="switch" aria-checked="false" aria-label="{html.escape(camera.name)} 녹화" disabled>녹화 OFF</button></div></div>'
                     f'<dl><div><dt>입력</dt><dd>{html.escape(urlsplit(camera.stream_url).scheme.upper())}</dd></div>'
                     f'<div><dt>해상도</dt><dd class="resolution">-</dd></div>'
                     f'<div><dt>수신 Frame</dt><dd class="frames">0</dd></div>'
                     f'<div><dt>Drop</dt><dd class="drops">0</dd></div>'
                     f'<div><dt>재연결</dt><dd class="reconnects">0</dd></div>'
+                    f'<div><dt>연결 경로</dt><dd class="connection-route">기본 입력</dd></div>'
                     f'<div><dt>마지막 Frame</dt><dd class="last-frame">-</dd></div>'
                     f'<div><dt>검출 객체</dt><dd class="object-count">0</dd></div>'
                     f'<div><dt>AI 추론</dt><dd class="inference-time">-</dd></div></dl>'
                     f'<div class="actions"><a class="snapshot" href="/api/v1/cameras/{html.escape(camera.id)}/snapshot" '
                     f'target="_blank" rel="noopener">현재 화면 열기</a>'
                     f'<div><button class="labeling-open" type="button">라벨링</button>'
+                    f'<button class="connection-probe" type="button">연결 진단</button>'
                     f'<button class="roi-toggle" type="button">ROI 설정</button></div></div>'
+                    f'<p class="connection-result" role="status" aria-live="polite"></p>'
                     f'<div class="roi-panel" hidden><div class="roi-tools">'
                     f'<input class="roi-name" maxlength="40" value="감시영역" aria-label="ROI 이름">'
                     f'<select class="roi-type" aria-label="ROI 유형"><option value="include">포함영역</option>'
@@ -560,8 +797,10 @@ class WebApplication:
                     f'<button class="roi-save" type="button">저장</button></div>'
                     f'<p class="roi-help">다각형 추가 후 영상에서 3개 이상의 점을 클릭하고 첫 점을 다시 클릭하세요.</p>'
                     f'<ul class="roi-list"></ul></div></section>'
-                    for camera in application.cameras.values()
+                    for camera in application.cameras.values() if camera.enabled
                 )
+                if not cards:cards='<p class="camera-empty">사용 중인 카메라가 없습니다. 하단 카메라 사용 설정에서 TRUE를 선택하세요.</p>'
+                camera_controls=camera_controls_panel(list(application.cameras.values()),application.camera_toggle_handler is not None)
                 document = f"""<!doctype html>
 <html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>AI Edge Vision</title><link rel="stylesheet" href="/assets/styles.css"></head>
@@ -582,7 +821,10 @@ class WebApplication:
   </div>
   <p class="training-help">최소 5개의 저장 완료 라벨이 필요합니다. 학습 결과는 후보 모델로 저장되며 현재 운영 모델을 자동 교체하지 않습니다.</p>
   <pre class="training-log" hidden></pre>
-</section></main>
+</section>
+{CONNECTION_HTML}
+{DISCOVERY_HTML}
+{camera_controls}</main>
 <section class="labeling-modal" hidden aria-label="스크린샷 라벨링">
   <div class="labeling-dialog">
     <header><div><p>DATA LABELING</p><h2><span class="labeling-camera">-</span> 스크린샷 라벨링</h2></div>
@@ -625,7 +867,7 @@ main{width:min(1480px,100%);margin:auto}.page-title{display:flex;align-items:end
 .camera-card header{display:flex;align-items:center;justify-content:space-between;margin-bottom:13px}.camera-card header>div{display:grid;grid-template-columns:auto 1fr;align-items:center;column-gap:9px}
 h2{font-size:18px;margin:0}.status-text{grid-column:2;margin:3px 0 0;color:#91a4bb;font-size:12px}.status-dot{width:10px;height:10px;border-radius:50%;background:#f59e0b;box-shadow:0 0 16px currentColor}
 .camera-card.online .status-dot{background:#34d399}.camera-card.offline .status-dot{background:#fb7185}.fullscreen,.roi-toggle,.labeling-open,.roi-tools button,.roi-tools select,.roi-tools input{border:1px solid #385574;background:#13263c;color:#dce9f7;padding:8px 12px;border-radius:9px}.fullscreen,.roi-toggle,.labeling-open,.roi-tools button{cursor:pointer}.labeling-open{border-color:#22c55e;color:#bbf7d0;margin-right:8px}
-.video-wrap{position:relative;aspect-ratio:16/9;display:grid;place-items:center;overflow:hidden;border-radius:12px;background:#02060b;border:1px solid #1f334b}.video-wrap img{width:100%;height:100%;object-fit:contain}.roi-canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}.camera-card.roi-editing .roi-canvas{pointer-events:auto;cursor:crosshair}.camera-card.roi-editing .video-wrap{border-color:#38bdf8;box-shadow:0 0 0 2px #38bdf844}
+.video-wrap{position:relative;width:min(100%,var(--preview-width,100%));aspect-ratio:var(--preview-ratio,16/9);margin-inline:auto;display:grid;place-items:center;overflow:hidden;border-radius:12px;background:#02060b;border:1px solid #1f334b}.video-wrap:fullscreen{width:100%;height:100%;aspect-ratio:auto}.video-wrap img{width:100%;height:100%;object-fit:contain;min-width:0;min-height:0}.roi-canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}.camera-card.roi-editing .roi-canvas{pointer-events:auto;cursor:crosshair}.camera-card.roi-editing .video-wrap{border-color:#38bdf8;box-shadow:0 0 0 2px #38bdf844}
 dl{display:grid;grid-template-columns:repeat(6,1fr);gap:8px;margin:13px 0}dl div{background:#101f32;padding:10px;border-radius:9px;min-width:0}dt{font-size:10px;text-transform:uppercase;color:#7f94ad;margin-bottom:5px}dd{margin:0;font-size:13px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .actions{display:flex;align-items:center;justify-content:space-between}.snapshot{display:inline-block;color:#7dd3fc;text-decoration:none;font-size:13px;font-weight:700;padding:6px 0}.roi-panel{margin-top:14px;padding-top:14px;border-top:1px solid #28415f}.roi-tools{display:flex;flex-wrap:wrap;gap:8px}.roi-tools input{min-width:130px;flex:1}.roi-save{background:#0369a1!important;border-color:#38bdf8!important}.roi-help{font-size:12px;color:#91a4bb;margin:10px 0}.roi-help.error{color:#fda4af}.roi-list{display:flex;flex-wrap:wrap;gap:7px;list-style:none;padding:0;margin:0}.roi-list li{display:flex;align-items:center;gap:7px;background:#101f32;border:1px solid #28415f;padding:6px 8px;border-radius:8px;font-size:12px}.roi-list .swatch{width:8px;height:8px;border-radius:50%;background:#38bdf8}.roi-list li.exclude .swatch{background:#fb7185}.roi-list button{border:0;background:none;color:#fda4af;cursor:pointer;padding:0 2px}
 .labeling-modal{position:fixed;inset:0;z-index:100;background:#02060be8;padding:24px;overflow:auto}.labeling-modal[hidden]{display:none}.labeling-dialog{width:min(1500px,100%);margin:auto;background:#0d1b2d;border:1px solid #385574;border-radius:18px;padding:16px;box-shadow:0 28px 90px #000}.labeling-dialog>header{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px}.labeling-dialog header p{margin:0 0 4px;color:#22c55e;font-size:11px;font-weight:800;letter-spacing:.18em}.labeling-dialog button,.labeling-dialog select,.labeling-dialog textarea{border:1px solid #385574;background:#13263c;color:#dce9f7;padding:9px 11px;border-radius:9px}.labeling-dialog button{cursor:pointer}.labeling-layout{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:16px}.labeling-stage{position:relative;display:grid;place-items:center;min-height:420px;background:#02060b;border:1px solid #28415f;border-radius:12px;overflow:hidden}.labeling-stage img{display:block;max-width:100%;max-height:76vh}.labeling-stage img[hidden]{display:none}.labeling-stage canvas{position:absolute;inset:0;width:100%;height:100%;cursor:crosshair;touch-action:none}.labeling-loading{color:#91a4bb;font-size:14px}.labeling-loading[hidden]{display:none}.labeling-loading.error{color:#fda4af}.labeling-sidebar{display:flex;flex-direction:column;gap:10px}.labeling-sidebar label{display:flex;flex-direction:column;gap:6px;font-size:12px;color:#9fb2c8}.labeling-buttons{display:grid;gap:7px}.labeling-class-panel{padding:10px;background:#101f32;border:1px solid #28415f;border-radius:10px}.labeling-class-panel textarea{width:100%;resize:vertical}.labeling-class-panel p,.labeling-help{font-size:12px;color:#91a4bb;margin:8px 0}.labeling-help.error{color:#fda4af}.labeling-help.success{color:#86efac}.labeling-box-list{margin:0;padding-left:24px;max-height:260px;overflow:auto}.labeling-box-list li{font-size:12px;margin:5px 0;color:#c9d8e8}.labeling-box-list button{float:right;border:0;padding:0 5px;color:#fda4af;background:none}.labeling-save{margin-top:auto;background:#047857!important;border-color:#34d399!important;font-weight:800}
@@ -663,12 +905,116 @@ async function updateEvents() {
     });
   } catch (_) { eventCount.textContent = '조회 실패'; }
 }
+function sizeCameraPreview(card,width,height) {
+  if(!Number.isInteger(width)||!Number.isInteger(height)||width<=0||height<=0)return;
+  const wrap=card.querySelector('.video-wrap');
+  const lowerResolution=width<1280||height<720;
+  wrap.style.setProperty('--preview-width',lowerResolution?`${width}px`:'100%');
+  wrap.style.setProperty('--preview-ratio',`${width} / ${height}`);
+}
+function renderRecording(card,recording) {
+  const status=card.querySelector('.recording-status'),button=card.querySelector('.recording-toggle');
+  const enabled=!!recording?.enabled;
+  status.textContent=!recording?'녹화 사용 불가':({finalizing:'녹화 OFF · 파일 저장 중',recording:'● REC 녹화 중',waiting:'● 녹화 대기',off:'녹화 꺼짐',error:enabled?'녹화 오류':'파일 저장 오류'}[recording.state]||'녹화 상태 확인 중');
+  status.dataset.state=recording?.state||'unavailable';
+  status.title=recording?.last_error||'';
+  button.setAttribute('aria-checked',String(enabled));
+  button.textContent=enabled?'녹화 ON':'녹화 OFF';
+  button.disabled=!recording||!!recording.finalizing;
+  const fps=card.querySelector('.recording-fps'),save=card.querySelector('.recording-fps-save');
+  fps.disabled=save.disabled=!recording||enabled||!!recording.finalizing;
+  fps.title='?? OFF ? FPS? ????? (0.1~60)';
+  if(recording && document.activeElement!==fps && !fps.dataset.dirty)fps.value=recording.nominal_fps;
+
+}
+cards.forEach(card=>{
+  const button=card.querySelector('.recording-toggle');
+  const fps=card.querySelector('.recording-fps'),save=card.querySelector('.recording-fps-save');
+  fps.addEventListener('input',()=>{fps.dataset.dirty='true';});
+  save.addEventListener('click',async()=>{
+    if(card.recordingBusy||!fps.reportValidity())return;
+    card.recordingBusy=true;save.disabled=true;button.disabled=true;fps.disabled=true;
+    const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),10000);
+    try {
+      const response=await fetch(`/api/v1/cameras/${encodeURIComponent(card.dataset.cameraId)}/recording`,{
+        method:'PUT',headers:{'Content-Type':'application/json'},signal:controller.signal,
+        body:JSON.stringify({nominal_fps:Number(fps.value)})});
+      const data=await response.json();
+      if(!response.ok)throw new Error(data.error||String(response.status));
+      delete fps.dataset.dirty;renderRecording(card,data.recording);
+    } catch(error) {
+      card.querySelector('.recording-status').textContent='FPS ?? ??';
+      card.querySelector('.recording-status').title=error.message;
+    } finally {clearTimeout(timer);card.recordingBusy=false;update(card);}
+  });
+  button.addEventListener('click',async()=>{
+    if(card.recordingBusy)return;
+    card.recordingBusy=true;button.disabled=true;
+    card.querySelector('.recording-status').textContent='녹화 변경 중…';
+    const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),10000);
+    try {
+      const response=await fetch(`/api/v1/cameras/${encodeURIComponent(card.dataset.cameraId)}/recording`,{
+        signal:controller.signal,
+        method:'PUT',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({enabled:button.getAttribute('aria-checked')!=='true'})});
+      const data=await response.json();
+      if(!response.ok)throw new Error(data.error||String(response.status));
+      renderRecording(card,data.recording);
+    } catch(error) {
+      card.querySelector('.recording-status').textContent='녹화 변경 실패';
+      card.querySelector('.recording-status').title=error.message;
+      button.disabled=false;
+    } finally {clearTimeout(timer);card.recordingBusy=false;}
+  });
+});
+function setupSynchronizedPreview(card,image) {
+  card.synchronizedPreview=true;
+  let currentUrl=null;
+  const refresh=async()=>{
+    const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),5000);
+    let nextUrl=null;
+    try {
+      const response=await fetch(`/api/v1/cameras/${encodeURIComponent(card.dataset.cameraId)}/preview`,{cache:'no-store',signal:controller.signal});
+      if(!response.ok)throw new Error(String(response.status));
+      const data=await response.json();
+      const bytes=Uint8Array.from(atob(data.image_jpeg),c=>c.charCodeAt(0));
+      nextUrl=URL.createObjectURL(new Blob([bytes],{type:'image/jpeg'}));
+      // Remove the previous overlay before changing the image, then await this image.
+      showDetections(card,[]);
+      image.src=nextUrl;
+      await image.decode();
+      sizeCameraPreview(card,data.width,data.height);
+      showDetections(card,data.detections||[]);
+      card.dataset.previewSequence=String(data.frame_sequence);
+      if(currentUrl)URL.revokeObjectURL(currentUrl);
+      currentUrl=nextUrl;nextUrl=null;
+    } catch(_) {showDetections(card,[]);}
+    finally {
+      clearTimeout(timer);
+      if(nextUrl)URL.revokeObjectURL(nextUrl);
+      setTimeout(refresh,200);
+    }
+  };
+  refresh();
+}
+function showDetections(card,detected) {
+  clearTimeout(card.detectionExpiry);
+  const counts=detected.reduce((result,item)=>{result[item.class_name]=(result[item.class_name]||0)+1;return result},{});
+  card.querySelector('.object-count').textContent=Object.entries(counts).map(([name,count])=>`${name} ${count}`).join(' / ')||'0';
+  card.dispatchEvent(new CustomEvent('detections',{detail:detected}));
+  if(detected.length)card.detectionExpiry=setTimeout(()=>showDetections(card,[]),1000);
+}
 async function update(card) {
+  if(card.statusBusy||card.recordingBusy)return;
+  card.statusBusy=true;
+  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),5000);
   const id = card.dataset.cameraId;
   try {
-    const response = await fetch(`/api/v1/cameras/${encodeURIComponent(id)}/status`, {cache:'no-store'});
+    const response = await fetch(`/api/v1/cameras/${encodeURIComponent(id)}/status`, {cache:'no-store',signal:controller.signal});
     if (!response.ok) throw new Error(String(response.status));
     const data = await response.json();
+    if (!card.recordingBusy) renderRecording(card,data.recording);
+    sizeCameraPreview(card,data.width,data.height);
     const online = data.state === 'streaming';
     card.classList.toggle('online', online); card.classList.toggle('offline', !online);
     card.querySelector('.status-text').textContent = online ? '실시간 연결됨' : `상태: ${data.state}`;
@@ -676,12 +1022,11 @@ async function update(card) {
     card.querySelector('.frames').textContent = data.received_frames.toLocaleString();
     card.querySelector('.drops').textContent = data.dropped_frames.toLocaleString();
     card.querySelector('.reconnects').textContent = data.reconnects.toLocaleString();
+    card.querySelector('.connection-route').textContent = data.connection?.selected_url ? `${data.connection.transport}: ${data.connection.selected_url}` : '기본 입력';
     card.querySelector('.last-frame').textContent = fmt(data.last_frame_at);
     const detected = data.display_detections || [];
-    const counts = detected.reduce((result,item)=>{result[item.class_name]=(result[item.class_name]||0)+1;return result},{});
-    card.querySelector('.object-count').textContent = Object.entries(counts).map(([name,count])=>`${name} ${count}`).join(' / ') || '0';
+    if(!card.synchronizedPreview)showDetections(card,detected);
     card.querySelector('.inference-time').textContent = data.inference_ms == null ? '-' : `${data.inference_ms.toFixed(1)} ms`;
-    card.dispatchEvent(new CustomEvent('detections', {detail:detected}));
     let summary=card.querySelector('.judgment-summary');
     if (!summary) { summary=document.createElement('p'); summary.className='judgment-summary'; card.appendChild(summary); }
     if (data.judgment) {
@@ -692,9 +1037,11 @@ async function update(card) {
     } else summary.textContent='';
     if (data.recording) summary.textContent+=` · 녹화 ${data.recording.accepted_frames} 입력 / ${data.recording.stored_input_frames} 저장 / ${data.recording.queue_dropped} 누락`;
   } catch (_) {
+    showDetections(card,[]);
+    if (!card.recordingBusy) { card.querySelector('.recording-status').textContent='녹화 상태 확인 실패'; card.querySelector('.recording-toggle').disabled=true; }
     card.classList.remove('online'); card.classList.add('offline');
     card.querySelector('.status-text').textContent = '상태 조회 실패';
-  }
+  } finally {clearTimeout(timer);card.statusBusy=false;}
 }
 function setupRoi(card) {
   const id = card.dataset.cameraId, wrap = card.querySelector('.video-wrap');
@@ -714,7 +1061,7 @@ function setupRoi(card) {
     ctx.lineWidth=2; if(!active)ctx.fill(); ctx.stroke();
     points.forEach(p=>{ctx.beginPath();ctx.arc(r.x+p[0]*r.w,r.y+p[1]*r.h,4,0,Math.PI*2);ctx.fillStyle=excluded?'#fb7185':'#38bdf8';ctx.fill()});
   };
-  const drawDetections = () => {const r=imageRect(),colors={forklift:'#f97316',person:'#22c55e',forklift_person_risk:'#ef4444'};ctx.font='bold 13px Segoe UI';detections.forEach(item=>{const b=item.box,x=r.x+b.x1*r.w,y=r.y+b.y1*r.h,w=(b.x2-b.x1)*r.w,h=(b.y2-b.y1)*r.h,color=colors[item.class_name]||'#eab308';ctx.strokeStyle=color;ctx.lineWidth=item.class_name==='forklift_person_risk'?5:3;ctx.strokeRect(x,y,w,h);const id=item.track_id?` #${item.track_id.split('-').pop()}`:'';const text=`${item.class_name.toUpperCase()}${id} ${(item.confidence*100).toFixed(2)}%`;const tw=ctx.measureText(text).width+10;ctx.fillStyle=color;ctx.fillRect(x,Math.max(0,y-22),tw,22);ctx.fillStyle='#fff';ctx.fillText(text,x+5,Math.max(15,y-6))})};
+  const drawDetections = () => {const r=imageRect(),colors={forklift:'#f97316',person:'#22c55e',car:'#38bdf8',truck:'#a78bfa',bus:'#facc15',motorcycle:'#2dd4bf',bicycle:'#e879f9',forklift_person_risk:'#ef4444'};ctx.font='bold 13px Segoe UI';detections.forEach(item=>{const b=item.box,x=r.x+b.x1*r.w,y=r.y+b.y1*r.h,w=(b.x2-b.x1)*r.w,h=(b.y2-b.y1)*r.h,color=colors[item.class_name]||'#eab308';ctx.strokeStyle=color;ctx.lineWidth=item.class_name==='forklift_person_risk'?5:3;ctx.strokeRect(x,y,w,h);const id=item.track_id?` #${item.track_id.split('-').pop()}`:'';const text=`${item.class_name.toUpperCase()}${id} ${(item.confidence*100).toFixed(2)}%`;const tw=ctx.measureText(text).width+10;ctx.fillStyle=color;ctx.fillRect(x,Math.max(0,y-22),tw,22);ctx.fillStyle='#fff';ctx.fillText(text,x+5,Math.max(15,y-6))})};
   const draw = () => { ctx.clearRect(0,0,canvas.width,canvas.height); drawDetections(); rois.forEach(r=>polygon(r.points,r.excluded)); polygon(current,card.querySelector('.roi-type').value==='exclude',true); };
   const renderList = () => {
     const list=card.querySelector('.roi-list'); list.replaceChildren();
@@ -786,7 +1133,12 @@ function setupTraining() {
 }
 setupTraining();
 cards.forEach(card => {
-  card.querySelector('.fullscreen').addEventListener('click', () => card.querySelector('.video-wrap').requestFullscreen());
+  card.querySelector('.fullscreen').addEventListener('click', () => card.querySelector('.camera-preview').requestFullscreen());
+  const image=card.querySelector('.video-wrap img');
+  const sizePreview=()=>sizeCameraPreview(card,image.naturalWidth,image.naturalHeight);
+  image.addEventListener('load',sizePreview);
+  if(image.complete)sizePreview();
+  setupSynchronizedPreview(card,image);
   setupRoi(card);
   update(card);
 });
@@ -801,6 +1153,7 @@ class ManagementServer:
         if host not in {"127.0.0.1", "localhost", "::1"}:
             raise ValueError("non-loopback bind requires authentication and HTTPS")
         self._server = ThreadingHTTPServer((host, port), application.handler_type())
+        self._application = application
         self._server.daemon_threads = True
         self._thread: threading.Thread | None = None
 
@@ -816,7 +1169,35 @@ class ManagementServer:
         self._thread.start()
 
     def stop(self) -> None:
+        self._application.connection_diagnostics.close()
         self._server.shutdown()
         self._server.server_close()
         if self._thread:
             self._thread.join(timeout=3)
+
+
+STYLES_CSS += DISCOVERY_CSS
+APP_JS += DISCOVERY_JS
+APP_JS += CONNECTION_JS
+STYLES_CSS += CAMERA_CONTROLS_CSS
+APP_JS += CAMERA_CONTROLS_JS
+
+STYLES_CSS += """
+.camera-preview{position:relative;min-width:0}
+.camera-preview:fullscreen{display:grid;place-items:center;background:#02060b;width:100%;height:100%}
+.camera-preview:fullscreen .video-wrap{width:100%;height:100%;aspect-ratio:auto}
+.recording-controls{position:absolute;top:10px;right:10px;z-index:3;display:flex;flex-wrap:wrap;justify-content:flex-end;align-items:center;gap:8px;box-sizing:border-box;max-width:calc(100% - 20px);padding:7px 9px;border-radius:10px;background:#07111ee6;color:#e2e8f0;font-size:13px}
+.recording-status[data-state="recording"]{color:#fb7185;font-weight:700}
+.recording-status[data-state="waiting"],.recording-status[data-state="finalizing"]{color:#fbbf24}
+.recording-status[data-state="error"]{color:#fb7185}
+.recording-status{min-width:0;overflow-wrap:anywhere}
+.recording-toggle{flex-shrink:0;cursor:pointer;border:1px solid #64748b;border-radius:16px;padding:6px 10px;background:#334155;color:white;white-space:nowrap}
+.recording-toggle[aria-checked="true"]{background:#be123c;border-color:#fb7185}
+.recording-toggle:disabled{opacity:.6;cursor:wait}
+.recording-toggle:focus-visible{outline:2px solid #38bdf8;outline-offset:2px}
+"""
+
+STYLES_CSS += """
+.recording-fps{width:65px;padding:5px;border:1px solid #64748b;border-radius:6px;background:#13263c;color:white}
+.recording-fps-save{padding:6px;border:1px solid #64748b;border-radius:6px;background:#334155;color:white;cursor:pointer}
+"""

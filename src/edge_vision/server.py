@@ -186,6 +186,10 @@ def main(argv: Sequence[str] | None = None) -> None:
             if args.object_tile_grid == "2x2"
             else base_detector
         )
+        vehicle_settings=config_store.load_vehicle_detection()
+        if vehicle_settings.enabled:
+            from .vehicle_detection import YoloXVehicleDetector,VehicleAugmentedDetector
+            detector=VehicleAugmentedDetector(detector,YoloXVehicleDetector(project_root/vehicle_settings.model_path,confidence=vehicle_settings.confidence))
         detection_worker = PersonDetectionWorker(
             camera.id,
             supervisor.broker(camera.id),
@@ -220,6 +224,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             clip_recorder=clip_recorder,
             labeling_store=labeling_store,
             training_manager=IncrementalTrainingManager(project_root, labeling_store),
+            config_store=config_store,
         ),
         port=args.port,
     )

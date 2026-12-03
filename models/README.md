@@ -4,7 +4,7 @@
 
 - File: `yolox_tiny.onnx`
 - Source: official Megvii YOLOX 0.1.1rc0 release
-- Task: COCO object detection; this product adapter enables class 0 (`person`) only
+- Task: COCO object detection; person adapter enables class 0 (`person`); the optional vehicle adapter enables `bicycle`, `car`, `motorcycle`, `bus`, and `truck`
 - Input: 416×416
 - Runtime: ONNX Runtime CPU Execution Provider
 - SHA-256: `427CC366D34E27FF7A03E2899B5E3671425C262EA2291F88BB942BC1CC70B0F7`
@@ -61,3 +61,5 @@ objects = FeatureDefinition(
 ```
 
 추가 객체탐지 Model은 활성 Model로 Registry에 등록한 뒤 ROI-OBJECT의 새 역할로 연결한다. Scheduler는 같은 Frame에서 동일 Model ID를 한 번만 실행하고 여러 기능에 결과를 공유한다. 실제 운영 연결 전에는 Class Mapping, 중복 Class Fusion/NMS 정책과 Model Gate를 승인해야 한다.
+
+General vehicle detection configuration and validation: `docs/VEHICLE_DETECTION.md`.

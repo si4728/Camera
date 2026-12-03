@@ -34,7 +34,7 @@ class EventEvidenceStore:
             "forklift_person_risk": (30, 30, 230),
         }
         for detection in detections:
-            if detection.confidence<self.confidence_policy.box_min_confidence:continue
+            if detection.confidence<self.confidence_policy.box_threshold_for(frame.camera_id):continue
             box = detection.box
             x1, y1 = int(box.x1 * width), int(box.y1 * height)
             x2, y2 = int(box.x2 * width), int(box.y2 * height)

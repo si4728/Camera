@@ -13,6 +13,9 @@ dependencies = [
   "opencv-python-headless>=4.10",
 ]
 
+[project.optional-dependencies]
+youtube = ["yt-dlp"]
+
 [project.scripts]
 edge-vision-server = "edge_vision.server:main"
 

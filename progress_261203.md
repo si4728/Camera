@@ -7,6 +7,8 @@
 
 ## 1. 현재 개발 상태
 
+> 같은 날 추가 반영: ONVIF·연결 후보·자동 전환·진단 기능을 단계별 구현하고 직접 시험했다. 아래 최초 현황 이후의 변경과 최신 검증은 [카메라 연결 단계 기록](docs/CAMERA_CONNECTION_STAGES.md) 및 본 문서 15절을 따른다.
+
 영상 수신 → AI 분석 → 화면 표시 → 이벤트·증거 저장 → 라벨 검수 → 추가 학습까지 주요 흐름이 구현돼 있다. 다만 실제 다채널 처리 성능, PPE·낙상 정확도, 외부 장치 연동, 장기 운영과 출시 검증은 추가 작업이 필요하다.
 
 기능 코드의 존재, 실행 경로 연결, 실제 장비 검증, 제품 수용 기준 통과는 구분한다. 본 문서의 구현 표시는 해당 범위에 대한 것이며 제품 전체 완료를 뜻하지 않는다.
@@ -202,7 +204,7 @@
 3. PPE·낙상의 독립 GT, 정확도·오경보·연속성 평가.
 4. 다채널 Rule→Event→Snapshot/Clip 연결과 실제 전후 시간 검증.
 5. 저장기간·용량 제한, 저용량·disk-full·삭제 실패 정책.
-6. ONVIF Discovery/Profile과 실제 제조사·RTSP 호환성 검증.
+6. 구현된 ONVIF Discovery/Profile의 실장비 검증과 제조사·RTSP 호환성 확대.
 7. 설치 Setup 및 Camera/AI/Rule/Storage 운영 UI 완성.
 8. 운영 MQTT 브로커·Relay/USB 경보 장치 실제 연동.
 9. Windows Service, watchdog, backup/restore, diagnostics, 오프라인 업데이트·rollback.
@@ -228,3 +230,33 @@
 - [저장 내구성·MQTT·Pose](docs/DURABLE_MQTT_POSE_STATUS.md)
 - [별도 OnVision 프로젝트](onvision-main/README.md)
 - [기존 오프라인 회귀 결과](artifacts/distance_policy_safe_regression.json)
+
+## 15. 금일 추가 반영: 카메라 능동 연결
+
+- ONVIF WS-Discovery, Media/Media2 프로파일·영상 URI 조회, 구형 GetCapabilities fallback.
+- 장치별 연결 후보, 실제 프레임 검증, 정상 연결 기억, 전송·스트림 전환, 프레임 정지 watchdog.
+- HTTP 응답 기반 JPEG/MJPEG/MP4/HLS 판별, HTTP Digest, RTSPS 및 FFmpeg 확장 입력 경로.
+- 인증 실패 대기, NVR source token 분리, 종료 실패 어댑터 격리, URL 인증정보·query 마스킹.
+- Dashboard 연결 진단·ONVIF 탐색과 CLI inspect/probe/register/capabilities.
+- camera1~6에 새 연결 정책을 설정하고, camera1~4는 기존 실행 환경의 인증 URL 참조를 사용하도록 반영. 다른 입력·AI·녹화 설정은 보존.
+- 실제 카메라 1~4에서 각각 2560×1440 MJPEG 3프레임 수신·디코딩 성공. 별도 운영 서버 재시작·AI·녹화·경보 출력 없음.
+- 실제 localhost RTSP TCP/UDP, HLS·H.264·H.265, JPEG/MJPEG/MP4, Digest·SOAP 인증 및 장애 복구 시험 수행.
+- 최종 전체 테스트 **309/309 통과**, 오프라인 회귀 **291/291 통과**(localhost 관련 18개는 전체 시험에서 별도 실행), 실패·오류·skip 0개. Dashboard JavaScript 문법 검사 통과.
+- 실제 로컬 WS-Discovery는 실행했으나 응답 장치는 0개였다. 제조사별 ONVIF·RTSPS·SDK·장기 다채널 시험은 후속 검증 대상이다.
+
+단계별 실패·수정·재시험과 실행 명령은 [상세 기록](docs/CAMERA_CONNECTION_STAGES.md)에 정리했다. 최초 기록의 229개 통과는 이전 시험이며 이번 최종 결과는 `artifacts/camera_connection_full_tests_261203.log`와 `artifacts/camera_connection_safe_regression_261203.json`을 따른다.
+
+## 16. 메인 콘솔 카메라 사용 설정
+
+GitHub 공개 검증 요약: [verification_261203.json](docs/verification_261203.json).
+
+- 최하단에 등록된 모든 카메라의 TRUE/FALSE 버튼 제공.
+- FALSE 카메라는 영상 카드와 미리보기 URL을 생성하지 않으며 하단 관리 목록에서 재활성화 가능.
+- 버튼은 카메라 enabled만 저장하고 대상 수신·AI·녹화를 실행 중 변경. 다른 카메라는 계속 동작.
+- 저장·모델 준비·Runtime 적용 실패 복구, 반복 ON/OFF 및 전체 OFF 시작 상태 검증.
+- 현재 camera1·2·3=false와 camera4·5·6=true 설정은 유지.
+- 신규 테스트 12개 통과. 브라우저 도구 오류로 실제 화면 클릭 검증은 미완료이며 HTTP·HTML·JavaScript 검사 결과와 구분.
+- 기존 시간 의존 통합 시험의 프레임 주입·완료 대기를 동기화한 뒤 최종 전체 회귀 **321/321 통과**, 실패·오류·skip 0개. 결과: `artifacts/camera_enabled_verification_261203.json`.
+- 오프라인 회귀 **302/302 통과**. localhost 관련 19개는 전체 시험에서 실행했으며 결과는 `artifacts/camera_enabled_safe_regression_261203.json`에 기록.
+
+동작과 제한은 [카메라 사용 설정 안내](docs/CAMERA_ENABLED_CONTROLS.md)를 따른다. 이 코드 적용을 위한 최초 서버 재시작 후에는 버튼마다 서버를 재시작할 필요가 없다.

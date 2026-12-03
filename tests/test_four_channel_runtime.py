@@ -26,7 +26,7 @@ class FourChannelRuntimeTests(unittest.TestCase):
                     ai_fps=5,
                     display_fps=15,
                 )
-                for index in range(1, MAX_ACTIVE_CAMERAS + 1)
+                for index in range(1, 5)
             ]
             store.save_cameras(cameras)
             store.save_detection_storage(DetectionStorageConfig())

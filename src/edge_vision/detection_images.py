@@ -60,9 +60,9 @@ class DetectionImageRecorder:
                 linked_person=any(e['event_type']=='person' and e['track_id']==detection.track_id for e in judgment.local_events)
                 for roi_id in sorted(set(roi_ids)) or ([None] if linked_person else []):
                     yield ("roi_person",detection,roi_id,"Detected",detection.confidence,"object_model")
-            elif detection.class_name=="forklift":
+            elif detection.class_name in ("forklift","car","truck","bus","motorcycle","bicycle"):
                 for roi_id in sorted(set(roi_ids)) or [None]:
-                    yield ("forklift",detection,roi_id,"Detected",detection.confidence,"object_model")
+                    yield (detection.class_name,detection,roi_id,"Detected",detection.confidence,"object_model")
         for ppe in judgment.ppe:
             detection=persons.get(ppe.track_id)
             if detection is None:continue
@@ -92,7 +92,7 @@ class DetectionImageRecorder:
         height,width=image.shape[:2]
         ppe_by_track={p.track_id:p for p in judgment.ppe}
         for detection in judgment.objects:
-            if detection.confidence<self.confidence_policy.box_min_confidence:continue
+            if detection.confidence<self.confidence_policy.box_threshold_for(frame.camera_id):continue
             b=detection.box;x1,y1=int(b.x1*width),int(b.y1*height);x2,y2=int(b.x2*width),int(b.y2*height)
             cv2.rectangle(image,(x1,y1),(x2,y2),(0,210,240),2)
             label=f"{detection.class_name} {detection.track_id or ''} {detection.confidence*100:.2f}%"

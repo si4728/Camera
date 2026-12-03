@@ -3,7 +3,7 @@
 Format edge-frame-reference-v1 is an indexed recording, not a conventional MP4.
 Only changed/forced frames have JPEG assets. The index records every accepted PTS.
 """
-from dataclasses import dataclass,asdict
+from dataclasses import dataclass,asdict,replace
 from pathlib import Path
 import hashlib,json,math,os,queue,threading,time,uuid
 import cv2
@@ -227,43 +227,105 @@ class RealVideoSegmentRecorder(ReferenceSegmentRecorder):
 
 class AsyncVideoRecorder:
     @classmethod
-    def from_config_store(cls,store,camera_id):
+    def from_config_store(cls,store,camera_id,*,camera_enabled=True):
         settings=store.load_video_recording(camera_id)
+        if not camera_enabled:settings=replace(settings,enabled=False)
         recorder=RealVideoSegmentRecorder if settings.output_format=="mp4" else ReferenceSegmentRecorder
         return cls(recorder(settings,store.path.resolve().parent/settings.output_directory,camera_id=camera_id))
 
     def __init__(self,recorder):
+        self._control_lock=threading.RLock()
         self.recorder=recorder;self.queue=queue.Queue(recorder.settings.queue_capacity)
-        self.dropped=0;self.last_error=None;self.failures=0;self.submitted=0;self.high_water=0;self._closed=False;self._end=None;self._sentinel=object()
+        self.dropped=0;self.last_error=None;self.failures=0;self.submitted=0;self.high_water=0;self._closed=False;self._end=None;self._sentinel=object();self._last_consumed_at=None
+        self._enabled=recorder.settings.enabled;self._stopping=threading.Event();self._finalizing=False
         self.thread=None
         if recorder.settings.enabled:
             self.thread=threading.Thread(target=self._run,name="local-video-recorder",daemon=True);self.thread.start()
 
+    def set_enabled(self,enabled,*,persist=None,settings=None):
+        if type(enabled) is not bool:raise ValueError("enabled must be boolean")
+        with self._control_lock:
+            if self._closed:raise RuntimeError("recorder closed")
+            if enabled and self._finalizing:raise RuntimeError("Recording file is still finalizing")
+            candidate=None
+            if enabled and not self._enabled:
+                old=self.recorder
+                candidate=type(old)(replace(settings or old.settings,enabled=True),old.root,camera_id=old.camera_id)
+            if persist is not None:persist()
+            if self._enabled == enabled:return
+            if not enabled:
+                self._enabled=False
+                self._finalizing=self.thread is not None and self.thread.is_alive()
+                self._stopping.set()
+                return
+            old=self.recorder
+            self.recorder=candidate
+            self.queue=queue.Queue(self.recorder.settings.queue_capacity)
+            self._end=None;self._last_consumed_at=None;self.last_error=None
+            self._stopping=threading.Event();self._enabled=True
+            self.thread=threading.Thread(target=self._run,name="local-video-recorder",daemon=True)
+            self.thread.start()
+
+    def set_output_fps(self,fps,*,persist=None,settings=None):
+        if isinstance(fps,bool) or not isinstance(fps,(int,float)) or not math.isfinite(fps) or not .1<=fps<=60 or not math.isclose(fps*10,round(fps*10),abs_tol=1e-8):
+            raise ValueError("Output FPS must be 0.1 to 60 in 0.1 increments")
+        with self._control_lock:
+            if self._closed or self._enabled or self._finalizing:
+                raise RuntimeError("Stop recording and wait for finalization before changing FPS")
+            settings=replace(settings or self.recorder.settings,nominal_fps=float(fps))
+            candidate=type(self.recorder)(settings,self.recorder.root,camera_id=self.recorder.camera_id)
+            if persist is not None:persist(settings)
+            self.recorder=candidate
+
     def submit(self,frame):
+        if not self._control_lock.acquire(blocking=False):
+            self.dropped+=1
+            return False
+        try:return self._submit(frame)
+        finally:self._control_lock.release()
+
+    def _submit(self,frame):
         if self._closed:raise RuntimeError("recorder closed")
-        if self.thread is None:return False
+        if not self._enabled or self.thread is None:return False
         try:
             self.queue.put_nowait(frame);self.submitted+=1;self.high_water=max(self.high_water,self.queue.qsize());return True
         except queue.Full:self.dropped+=1;return False
 
     def _run(self):
         while True:
-            item=self.queue.get()
+            try:item=self.queue.get(timeout=.1)
+            except queue.Empty:
+                if self._stopping.is_set():break
+                continue
             try:
                 if item is self._sentinel:break
-                try:self.recorder.consume(item)
+                try:
+                    self.recorder.consume(item)
+                    self._last_consumed_at=time.monotonic()
                 except Exception as exc:self.failures+=1;self.last_error=type(exc).__name__
             finally:self.queue.task_done()
         try:self.recorder.close(self._end)
         except Exception as exc:self.failures+=1;self.last_error=type(exc).__name__
+        finally:
+            with self._control_lock:self._finalizing=False
 
     def close(self,end_epoch=None):
-        if self._closed:return
-        self._closed=True;self._end=end_epoch
-        if self.thread is not None:self.queue.put(self._sentinel);self.thread.join()
+        with self._control_lock:
+            self._closed=True;self._enabled=False
+            if end_epoch is not None:self._end=end_epoch
+            self._finalizing=self.thread is not None and self.thread.is_alive()
+            self._stopping.set()
+            thread=self.thread
+        if thread is not None:thread.join()
 
-    def status(self):return {**self.recorder.status(),"queue_dropped":self.dropped,"failures":self.failures,"last_error":self.last_error,
-        "queue_depth":self.queue.qsize(),"queue_capacity":self.queue.maxsize,"queue_high_water":self.high_water,"submitted_frames":self.submitted}
+    def status(self):
+        with self._control_lock:
+            enabled=self._enabled and not self._closed
+            active=enabled and self.recorder.segment is not None and self._last_consumed_at is not None and time.monotonic()-self._last_consumed_at<=self.recorder.settings.maximum_gap_seconds
+            state="finalizing" if self._finalizing else "error" if self.last_error else ("recording" if active else "waiting" if enabled else "off")
+            return {**self.recorder.status(),"enabled":enabled,"state":state,"finalizing":self._finalizing,
+                "nominal_fps":self.recorder.settings.nominal_fps,"queue_dropped":self.dropped,"failures":self.failures,"last_error":self.last_error,
+                "queue_depth":self.queue.qsize(),"queue_capacity":self.queue.maxsize,"queue_high_water":self.high_water,"submitted_frames":self.submitted}
 
 
 def timed_frames(index_path):

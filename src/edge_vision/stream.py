@@ -12,9 +12,10 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Protocol
 from urllib.parse import unquote, urlsplit, urlunsplit
-from urllib.request import Request, urlopen, build_opener, HTTPRedirectHandler
+from urllib.request import Request, urlopen, build_opener, HTTPRedirectHandler, HTTPPasswordMgrWithDefaultRealm, HTTPDigestAuthHandler
 import tempfile
 import os
+import socket
 
 from .domain import CameraConfig, Frame, WorkerHealth, WorkerState, utc_now
 
@@ -33,7 +34,10 @@ class BackoffPolicy:
     jitter_ratio: float = 0.1
 
     def delay(self, failures: int, random_value: float | None = None) -> float:
-        base = min(self.maximum_seconds, self.initial_seconds * self.multiplier ** max(0, failures - 1))
+        try:
+            base = min(self.maximum_seconds, self.initial_seconds * self.multiplier ** max(0, failures - 1))
+        except OverflowError:
+            base = self.maximum_seconds
         if self.jitter_ratio == 0:
             return base
         value = random.random() if random_value is None else random_value
@@ -113,6 +117,8 @@ class StreamWorker:
         self._reconnects = 0
         self._consecutive_failures = 0
         self._last_error: str | None = None
+        self._connection_history = {}
+        self._connection_status = {}
 
     def start(self) -> None:
         if not self.camera.enabled:
@@ -155,6 +161,7 @@ class StreamWorker:
                 reconnects=self._reconnects,
                 consecutive_failures=self._consecutive_failures,
                 last_error=self._last_error,
+                connection=dict(self._connection_status),
             )
 
     def _set_state(self, state: WorkerState) -> None:
@@ -163,6 +170,7 @@ class StreamWorker:
 
     def _run(self) -> None:
         failures = 0
+        terminal_state = WorkerState.STOPPED
         while not self._stop.is_set():
             source = None
             try:
@@ -170,19 +178,27 @@ class StreamWorker:
                 # Adapter construction can fail too; recover through the same
                 # backoff path as open/read failures instead of killing the worker.
                 source = self.source_factory(self.camera)
+                if hasattr(source, "set_history"):
+                    source.set_history(self._connection_history)
                 with self._source_lock:
                     self._source = source
                 source.open()
-                self._set_state(WorkerState.STREAMING)
                 while not self._stop.is_set():
                     frame = source.read()
                     self.broker.publish(frame)
                     with self._lock:
+                        self._state = WorkerState.STREAMING
                         self._received_frames += 1
                         self._last_frame_at = frame.captured_at
                         self._consecutive_failures = 0
+                        self._last_error = None
+                        if hasattr(source, "status"):
+                            self._connection_status = source.status()
                     failures = 0
             except EOFError:
+                if source is not None and hasattr(source, "status"):
+                    with self._lock:
+                        self._connection_status = source.status()
                 break
             except Exception as exc:
                 if self._stop.is_set():
@@ -193,6 +209,11 @@ class StreamWorker:
                     self._reconnects += 1
                     self._consecutive_failures = failures
                     self._last_error = f"{type(exc).__name__}: {exc}"
+                    if source is not None and hasattr(source, "status"):
+                        self._connection_status = source.status()
+                if str(exc) in {"authentication_failed", "credential_environment_missing", "credential_origin_mismatch"}:
+                    terminal_state = WorkerState.AUTH_REQUIRED
+                    break
                 self._stop.wait(self.backoff.delay(failures))
             finally:
                 if source is not None:
@@ -203,7 +224,7 @@ class StreamWorker:
                 with self._source_lock:
                     if self._source is source:
                         self._source = None
-        self._set_state(WorkerState.STOPPED)
+        self._set_state(terminal_state)
 
 
 class StreamSupervisor:
@@ -267,20 +288,29 @@ class FFmpegFrameSource:
         self.camera = camera
         self.ffmpeg = ffmpeg
         self.ffprobe = ffprobe
+        self.read_timeout_seconds = camera.connect_timeout_seconds
         self.width = 0
         self.height = 0
         self.sequence = 0
         self._process: subprocess.Popen[bytes] | None = None
         self._lock = threading.Lock()
+        self._closing = threading.Event()
 
     def open(self) -> None:
+        is_rtsp=urlsplit(self.camera.stream_url).scheme.lower() in {"rtsp", "rtsps"}
+        transport=["-rtsp_transport",self.camera.transport.value] if is_rtsp else []
+        tls = ["-tls_verify", "1"] if urlsplit(self.camera.stream_url).scheme.lower() in {"https", "rtsps", "rtmps"} else []
+        read_timeout = ["-timeout" if is_rtsp else "-rw_timeout", str(int(self.read_timeout_seconds*1000000))]
         probe = subprocess.run(
             [
                 self.ffprobe,
                 "-v", "error",
-                "-rtsp_transport", self.camera.transport.value,
+                *transport,
+                *tls,
+                *read_timeout,
+                "-analyzeduration", "1000000",
                 "-select_streams", "v:0",
-                "-show_entries", "stream=width,height",
+                "-show_entries", "stream=width,height,avg_frame_rate,codec_name",
                 "-of", "json",
                 self.camera.stream_url,
             ],
@@ -289,16 +319,36 @@ class FFmpegFrameSource:
             check=False,
         )
         if probe.returncode != 0:
+            detail = (probe.stderr or b"").lower()
+            if b"401" in detail or b"403" in detail or b"unauthorized" in detail:
+                raise ConnectionError("authentication_failed")
+            if b"decoder" in detail and b"not found" in detail:
+                raise ConnectionError("codec_unavailable")
+            if b"certificate" in detail or b"tls handshake" in detail:
+                raise ConnectionError("tls_error")
             raise ConnectionError("FFprobe could not read the RTSP video stream")
         try:
             stream = json.loads(probe.stdout)["streams"][0]
             self.width, self.height = int(stream["width"]), int(stream["height"])
+            if self.width <= 0 or self.height <= 0 or self.width * self.height > 33_177_600:
+                raise ValueError("invalid video dimensions")
+            self.codec_name = stream.get("codec_name", "unknown")
+            from fractions import Fraction
+            try:self.source_fps=float(Fraction(stream.get("avg_frame_rate","30/1")))
+            except (ValueError,ZeroDivisionError):self.source_fps=30.0
+            if not 0<self.source_fps<=240:self.source_fps=30.0
         except (KeyError, IndexError, TypeError, ValueError, json.JSONDecodeError) as exc:
             raise ConnectionError("RTSP stream has no usable video dimensions") from exc
+        if self._closing.is_set():
+            raise ConnectionError("stopped")
         command = [
             self.ffmpeg,
             "-nostdin", "-loglevel", "error",
-            "-rtsp_transport", self.camera.transport.value,
+            *transport,
+            *tls,
+            "-analyzeduration", "1000000",
+            *([] if is_rtsp else ["-re"]),
+            *read_timeout,
             "-i", self.camera.stream_url,
             "-an", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
         ]
@@ -312,6 +362,9 @@ class FFmpegFrameSource:
         )
         with self._lock:
             self._process = process
+        if self._closing.is_set():
+            self.close()
+            raise ConnectionError("stopped")
 
     def read(self) -> Frame:
         with self._lock:
@@ -337,12 +390,11 @@ class FFmpegFrameSource:
         )
 
     def close(self) -> None:
+        self._closing.set()
         with self._lock:
             process, self._process = self._process, None
         if process is None:
             return
-        if process.stdout:
-            process.stdout.close()
         if process.poll() is None:
             process.terminate()
             try:
@@ -350,6 +402,8 @@ class FFmpegFrameSource:
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=2)
+        if process.stdout:
+            process.stdout.close()
 
 
 def _jpeg_dimensions(data: bytes) -> tuple[int, int]:
@@ -384,6 +438,7 @@ class HttpMjpegFrameSource:
         self.camera = camera
         self.read_size = read_size
         self.max_frame_bytes = max_frame_bytes
+        self.read_timeout_seconds = camera.connect_timeout_seconds
         self.sequence = 0
         self._response = None
         self._buffer = bytearray()
@@ -398,19 +453,30 @@ class HttpMjpegFrameSource:
             host = f"{host}:{parts.port}"
         clean_url = urlunsplit((parts.scheme, host, parts.path, parts.query, parts.fragment))
         headers = {"Accept": "multipart/x-mixed-replace,image/jpeg"}
+        manager = HTTPPasswordMgrWithDefaultRealm()
         if parts.username is not None:
             credentials = f"{unquote(parts.username)}:{unquote(parts.password or '')}".encode("utf-8")
             headers["Authorization"] = "Basic " + base64.b64encode(credentials).decode("ascii")
+            manager.add_password(None, clean_url, unquote(parts.username), unquote(parts.password or ""))
         class NoRedirect(HTTPRedirectHandler):
             def redirect_request(self,*args,**kwargs):
                 raise ConnectionError('MJPEG redirects are disabled')
-        response = build_opener(NoRedirect).open(Request(clean_url, headers=headers), timeout=self.camera.connect_timeout_seconds)
+        response = build_opener(NoRedirect(), HTTPDigestAuthHandler(manager)).open(Request(clean_url, headers=headers), timeout=self.camera.connect_timeout_seconds)
         content_type = response.headers.get("Content-Type", "").lower()
+        if self._select_response(content_type, response):
+            return
         if "multipart/" not in content_type and "image/jpeg" not in content_type:
             response.close()
             raise ConnectionError(f"unexpected MJPEG content type: {content_type or 'missing'}")
         with self._lock:
             self._response = response
+        try:
+            response.fp.raw._sock.settimeout(self.read_timeout_seconds)
+        except AttributeError:
+            pass  # In-memory test response has no network socket.
+
+    def _select_response(self, content_type, response):
+        return False
 
     def read(self) -> Frame:
         while True:
@@ -431,7 +497,7 @@ class HttpMjpegFrameSource:
                 response = self._response
             if response is None:
                 raise RuntimeError("source is not open")
-            chunk = response.read(self.read_size)
+            chunk = getattr(response, "read1", response.read)(self.read_size)
             if not chunk:
                 raise ConnectionError("HTTP MJPEG stream ended")
             self._buffer.extend(chunk)
@@ -443,47 +509,67 @@ class HttpMjpegFrameSource:
         with self._lock:
             response, self._response = self._response, None
         if response is not None:
+            try:
+                response.fp.raw._sock.shutdown(socket.SHUT_RDWR)
+            except (AttributeError, OSError):
+                pass
             response.close()
 
 
 def default_source_factory(camera: CameraConfig) -> FrameSource:
+    if camera.connection.get("enabled"):
+        from .connection_runtime import ManagedFrameSource
+        return ManagedFrameSource(camera)
+    from .youtube_source import is_youtube_url, YouTubeFrameSource
+    if is_youtube_url(camera.stream_url):return YouTubeFrameSource(camera)
     scheme = urlsplit(camera.stream_url).scheme.lower()
     if scheme in {"http", "https"}:
         if urlsplit(camera.stream_url).path.lower().endswith('.mp4'):
             return HttpMp4FrameSource(camera)
-        return HttpMjpegFrameSource(camera)
-    if scheme == "rtsp":
+        return HttpAutoFrameSource(camera)
+    if scheme in {"rtsp", "rtsps", "rtmp", "rtmps", "srt", "udp", "rtp"}:
         return FFmpegFrameSource(camera)
     raise ValueError(f"unsupported stream scheme: {scheme}")
 
 
 class HttpMp4FrameSource:
     """Bounded finite HTTP file; media timestamps, realtime pacing, no automatic loop."""
-    def __init__(self,camera,maximum_bytes=64*1024*1024,download_seconds=30):
+    finite = True
+    def __init__(self,camera,maximum_bytes=64*1024*1024,download_seconds=30,*,response=None,prefix=b""):
         self.camera=camera;self.maximum_bytes=maximum_bytes;self.download_seconds=download_seconds
         self.sequence=0;self._capture=None;self._path=None;self._stop=threading.Event();self._response=None
+        self._provided_response=response;self._provided_prefix=prefix
+        self.read_timeout_seconds=camera.connect_timeout_seconds
 
     def open(self):
         import cv2
         parts=urlsplit(self.camera.stream_url)
         clean=urlunsplit((parts.scheme,parts.netloc.rsplit('@',1)[-1],parts.path,parts.query,''))
         headers={'Accept':'video/mp4'}
+        manager = HTTPPasswordMgrWithDefaultRealm()
         if parts.username is not None:
             value=f"{unquote(parts.username)}:{unquote(parts.password or '')}".encode()
             headers['Authorization']='Basic '+base64.b64encode(value).decode('ascii')
+            manager.add_password(None, clean, unquote(parts.username), unquote(parts.password or ''))
         class NoRedirect(HTTPRedirectHandler):
             def redirect_request(self,*args,**kwargs):
                 raise ConnectionError('MP4 redirects are disabled')
         started=time.monotonic()
         try:
-            self._response=build_opener(NoRedirect).open(Request(clean,headers=headers),timeout=self.camera.connect_timeout_seconds)
+            self._response=self._provided_response or build_opener(NoRedirect(), HTTPDigestAuthHandler(manager)).open(Request(clean,headers=headers),timeout=self.camera.connect_timeout_seconds)
+            self._provided_response=None
+            try:self._response.fp.raw._sock.settimeout(self.read_timeout_seconds)
+            except AttributeError:pass
             length=self._response.headers.get('Content-Length')
             if length and int(length)>self.maximum_bytes:raise ValueError('MP4 exceeds configured byte limit')
-            fd,self._path=tempfile.mkstemp(suffix='.mp4');count=0;prefix=b''
+            fd,self._path=tempfile.mkstemp(suffix='.mp4');count=len(self._provided_prefix);prefix=self._provided_prefix
             with os.fdopen(fd,'wb') as target:
+                target.write(self._provided_prefix)
                 while not self._stop.is_set():
                     if time.monotonic()-started>self.download_seconds:raise TimeoutError('MP4 download deadline exceeded')
-                    block=self._response.read(min(65536,self.maximum_bytes-count+1))
+                    try:self._response.fp.raw._sock.settimeout(min(self.read_timeout_seconds,max(.001,self.download_seconds-(time.monotonic()-started))))
+                    except AttributeError:pass
+                    block=getattr(self._response,'read1',self._response.read)(min(65536,self.maximum_bytes-count+1))
                     if not block:break
                     count+=len(block)
                     if count>self.maximum_bytes:raise ValueError('MP4 exceeds configured byte limit')
@@ -515,12 +601,83 @@ class HttpMp4FrameSource:
 
     def close(self):
         self._stop.set()
-        if self._response is not None:self._response.close();self._response=None
+        response,self._response=self._response,None
+        if response is not None:
+            try:response.fp.raw._sock.shutdown(socket.SHUT_RDWR)
+            except (AttributeError,OSError):pass
+            response.close()
+        if self._provided_response is not None:
+            self._provided_response.close();self._provided_response=None
         if self._capture is not None:self._capture.release();self._capture=None
         if self._path is not None:
             try:os.unlink(self._path)
             except FileNotFoundError:pass
             self._path=None
+
+
+class HttpAutoFrameSource(HttpMjpegFrameSource):
+    """Select MJPEG, snapshot, finite MP4 or FFmpeg streaming from the HTTP response."""
+    def __init__(self, camera):
+        super().__init__(camera)
+        self._delegate = None
+        self._snapshot = False
+        self._snapshot_read = False
+        self._stopped = threading.Event()
+
+    @property
+    def finite(self):
+        return bool(getattr(self._delegate, "finite", False))
+
+    def _select_response(self, content_type, response):
+        if "multipart/" in content_type:
+            return False
+        if "image/jpeg" in content_type:
+            self._snapshot = True
+            return False
+        prefix = b""
+        if not content_type or "octet-stream" in content_type:
+            prefix = response.read(32)
+            if prefix.startswith(b"\xff\xd8"):
+                self._snapshot = True
+                self._buffer.extend(prefix)
+                return False
+        if "video/mp4" in content_type or b"ftyp" in prefix:
+            self._delegate = HttpMp4FrameSource(self.camera, response=response, prefix=prefix)
+        elif "mpegurl" in content_type or content_type.startswith("video/") or prefix.startswith((b"#EXTM3U", b"G")):
+            self._delegate = FFmpegFrameSource(self.camera)
+        else:
+            response.close()
+            raise ConnectionError("unsupported_http_media")
+        if not isinstance(self._delegate, HttpMp4FrameSource):
+            response.close()
+        if hasattr(self._delegate, "read_timeout_seconds"):
+            self._delegate.read_timeout_seconds = self.read_timeout_seconds
+        self._delegate.open()
+        if self._stopped.is_set():
+            self._delegate.close()
+            raise ConnectionError("stopped")
+        return True
+
+    def read(self):
+        if self._stopped.is_set():
+            raise EOFError("stopped")
+        if self._delegate:
+            return self._delegate.read()
+        if self._snapshot and self._snapshot_read:
+            super().close()
+            if self._stopped.wait(1 / self.camera.display_fps):
+                raise EOFError("stopped")
+            self._buffer.clear()
+            self.open()
+        frame = super().read()
+        self._snapshot_read = self._snapshot
+        return frame
+
+    def close(self):
+        self._stopped.set()
+        if self._delegate:
+            self._delegate.close()
+        super().close()
 
 
 class SyntheticFrameSource:

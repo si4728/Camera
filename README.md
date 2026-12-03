@@ -1,5 +1,9 @@
 # AI Edge Vision Server
 
+Bottom console TRUE/FALSE controls and hidden disabled camera cards: [camera enabled controls](docs/CAMERA_ENABLED_CONTROLS.md).
+
+Camera connection stages, ONVIF discovery, candidate failover and direct verification: [2026-12-03 connection implementation](docs/CAMERA_CONNECTION_STAGES.md).
+
 Current source checkpoint and outstanding work: [2026-11-28 development checkpoint](docs/DEVELOPMENT_CHECKPOINT_20261128.md).
 
 Actual MP4 recording, automatic localhost evidence transfer, human label review and candidate training: [launch and workflow guide](docs/LOCAL_RECORDING_RETRAINING.md).
@@ -116,3 +120,5 @@ Windows cmd 사용 편의를 위해 `--camera_url`도 같은 옵션으로 지원
 - [구현 현황](docs/IMPLEMENTATION_STATUS.md)
 - [시험 계획](docs/test/TEST_PLAN.md)
 - [카메라 호환성 매트릭스](docs/test/CAMERA_COMPATIBILITY_MATRIX.md)
+
+Network video service discovery: [usage and supported probes](docs/VIDEO_DISCOVERY.md).

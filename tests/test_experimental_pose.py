@@ -155,6 +155,10 @@ class ExperimentalPoseTests(unittest.TestCase):
                     while (results.get("a") is None or results.get("a").frame_sequence!=t) and time.monotonic()<deadline:
                         time.sleep(.005)
                     self.assertEqual(results.get("a").frame_sequence,t)
+                    # This integration fixture needs every temporal observation.
+                    # Respect the worker's sampling interval even when a result
+                    # becomes visible immediately after publish on a fast thread.
+                    time.sleep(worker.period)
                 falls=[e for e in store.search() if e.event_type=="fall_confirmed"]
                 self.assertEqual(len(falls),1)
                 self.assertFalse(falls[0].metadata["alarm_eligible"])

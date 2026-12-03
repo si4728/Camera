@@ -1,0 +1,42 @@
+{
+  "date": "2026-12-03",
+  "executed": 321,
+  "passed": 321,
+  "failures": [],
+  "errors": [],
+  "skipped": [],
+  "elapsed_seconds": 141.449,
+  "log": "artifacts\\camera_enabled_full_tests_261203.log",
+  "browser_click_verification": "not_run_browser_tool_initialization_failed",
+  "production_restart_performed": false,
+  "actual_camera_flags_changed_during_tests": false,
+  "targeted_control_tests_passed": 12,
+  "offline_passed": 302,
+  "offline_excluded_localhost": 19,
+  "configured_enabled": {
+    "camera1": false,
+    "camera2": false,
+    "camera3": false,
+    "camera4": true,
+    "camera5": true,
+    "camera6": true
+  },
+  "rendered_camera_cards": [
+    "camera4",
+    "camera5",
+    "camera6"
+  ],
+  "footer_camera_controls": 6,
+  "javascript_syntax": "passed",
+  "whitespace_check": "passed",
+  "initial_full_test_timeout": "existing_event_http_timeout_then_standalone_passed",
+  "timing_fixture_improvement": "respect_worker_sampling_period_and_wait_for_whole_frame_completion",
+  "source_sha256": {
+    "application_runtime.py": "73c4dbe27c3d5f206d61b7308b8d49b527b28f89233cf2d7133df1aff1447670",
+    "config.py": "2781874adf3c563ab9826c0e2be2085380d60f787727104e84287252ffbe850f",
+    "video_recording.py": "29ff000f6947b8675334dd44fe2e74c055056d03e496c001102c3d4cd05dda98",
+    "web.py": "4cfad752fc0b01d7b7bc2b5db7d553557a7d1334428c7bb664891d40dc3ad0b6",
+    "camera_controls_ui.py": "c5068cb07ef81f04b3797f6a40a9f1b78cc5dca788d8eb287a622aa0c04e1e81"
+  },
+  "source_hash_basis": "local Windows working files before Git line-ending normalization"
+}
