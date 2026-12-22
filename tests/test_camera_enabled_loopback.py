@@ -23,6 +23,9 @@ class CameraEnabledLoopbackTests(unittest.TestCase):
                 with urlopen(request,timeout=10) as response:return json.load(response)
             try:
                 wait_for(lambda:runtime.results.get('b') is not None)
+                metrics = json.loads(get('/api/v1/inference'))
+                self.assertEqual(list(metrics['cameras']), ['b'])
+                self.assertGreater(metrics['cameras']['b']['objects']['calls'], 0)
                 other=runtime._camera_workers['b']
                 self.assertNotIn('data-camera-id="a"><header>',get('/').decode())
                 with self.assertRaises(HTTPError) as raised:get('/api/v1/cameras/a/snapshot')

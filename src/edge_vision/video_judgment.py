@@ -4,6 +4,7 @@ import threading
 import hashlib
 
 from .safety_pipelines import PpeState
+from .inference_scheduler import SampleInterval
 
 
 @dataclass(frozen=True)
@@ -20,6 +21,7 @@ class VideoJudgment:
     model_versions: dict = field(default_factory=dict)
     prediction_trace: dict = field(default_factory=dict)
     local_events: tuple = ()
+    ppe_rate_limited: bool = False
 
     def to_dict(self):
         return asdict(self)
@@ -27,13 +29,15 @@ class VideoJudgment:
 
 class VideoJudgmentProcessor:
     def __init__(self,*,ppe_model,ppe_pipeline,fall_runner,candidate_selector,
-                 supported_object_classes,maximum_frame_gap_seconds,image_recorder=None,config_store=None,local_event_service=None):
+                 supported_object_classes,maximum_frame_gap_seconds,image_recorder=None,config_store=None,local_event_service=None,
+                 ppe_max_fps=None):
         import math
         if "person" not in supported_object_classes or "forklift" not in supported_object_classes:
             raise ValueError("explicit person/forklift object contract required")
         if not math.isfinite(maximum_frame_gap_seconds) or maximum_frame_gap_seconds<=0:
             raise ValueError("explicit positive video frame gap required")
         self.ppe_model,self.ppe_pipeline=ppe_model,ppe_pipeline
+        self.ppe_interval = SampleInterval(ppe_max_fps)
         self.fall_runner,self.selector=fall_runner,candidate_selector
         self.classes=frozenset(supported_object_classes);self.maximum_gap=maximum_frame_gap_seconds
         if image_recorder is not None and config_store is not None:raise ValueError("choose a recorder or config store")
@@ -50,6 +54,7 @@ class VideoJudgmentProcessor:
             self.fall_runner.pipeline.remove_camera(camera_id)
             if hasattr(self.selector,"reset_camera"):self.selector.reset_camera(camera_id)
             self._frames.pop(camera_id,None)
+            self.ppe_interval.reset(camera_id)
             self._results.pop(camera_id,None)
 
     def get(self,camera_id):
@@ -70,8 +75,11 @@ class VideoJudgmentProcessor:
                 if len(ids)!=len(set(ids)):raise ValueError("duplicate person track")
                 from .inference import filter_by_rois
                 ppe_persons=filter_by_rois(persons,self.ppe_pipeline.rois)
-                equipment=self.ppe_model.infer(frame) if ppe_persons else []
-                ppe=self.ppe_pipeline.evaluate(frame,{"persons":persons,"equipment":equipment})
+                if not ppe_persons:
+                    self.ppe_interval.reset(frame.camera_id)
+                skipped = bool(ppe_persons) and not self.ppe_interval.due(frame)
+                equipment=self.ppe_model.infer(frame) if ppe_persons and not skipped else []
+                ppe=[] if skipped else self.ppe_pipeline.evaluate(frame,{"persons":persons,"equipment":equipment})
                 self.fall_runner.pipeline.observe_tracks(frame,persons)
                 postures=self.fall_runner.process(frame,self.selector(frame,persons))
                 # No pose probe is distinct from Unknown. Publish an explicit Unknown
@@ -88,7 +96,7 @@ class VideoJudgmentProcessor:
                     descriptor=getattr(model,"descriptor",None)
                     if descriptor is not None:versions[name]=asdict(descriptor)
                 if prediction_trace and prediction_trace.get('model'):versions['objects']=prediction_trace['model']
-                trace={**(prediction_trace or {}),'ppe_stage':{'settings':{'confidence':self.ppe_pipeline.confidence,
+                trace={**(prediction_trace or {}),'ppe_stage':{'rate_limited':skipped,'settings':{'confidence':self.ppe_pipeline.confidence,
                     'minimum_person_height_pixels':self.ppe_pipeline.minimum_height,'model_confidence':getattr(self.ppe_model,'confidence',None),
                     'nms_threshold':getattr(self.ppe_model,'nms_threshold',None)},'post_decode':[asdict(d) for d in equipment],
                     'final_states':[asdict(p) for p in ppe]},'pose_stage':{'settings':{'model_confidence':getattr(self.fall_runner.pose_model,'confidence',None),
@@ -99,7 +107,7 @@ class VideoJudgmentProcessor:
                     trace['distance_policy']={'policy':policy.to_dict(),'observations':[policy.observe(d,frame) for d in tracked_detections]}
                 trace['inference_frame']={'codec':frame.codec,'width':frame.width,'height':frame.height,
                     'payload_sha256':hashlib.sha256(frame.payload).hexdigest(),'pre_inference_overlay':False}
-                result=replace(result,model_versions=versions,prediction_trace=trace)
+                result=replace(result,model_versions=versions,prediction_trace=trace,ppe_rate_limited=skipped)
                 self.last_event_error=None
                 if self.local_event_service is not None:
                     try:result=replace(result,local_events=tuple(self.local_event_service.process(source_frame or frame,result)))

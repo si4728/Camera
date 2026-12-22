@@ -26,6 +26,7 @@ class YoloObjectDetector:
         input_size: int = 320,
         color_order: str = "rgb",
         capture_prediction_trace: bool = False,
+        threads: int = 4,
     ):
         if not model_path.exists():
             raise FileNotFoundError(model_path)
@@ -45,7 +46,8 @@ class YoloObjectDetector:
         self.capture_prediction_trace=capture_prediction_trace;self.last_prediction_trace={}
 
         options = ort.SessionOptions()
-        options.intra_op_num_threads = 4
+        options.intra_op_num_threads = threads
+        options.add_session_config_entry("session.intra_op.allow_spinning", "0")
         self._session = ort.InferenceSession(
             str(model_path), sess_options=options, providers=["CPUExecutionProvider"]
         )
@@ -74,8 +76,7 @@ class YoloObjectDetector:
         return self._descriptor
 
     def close(self) -> None:
-        """ONNX Runtime releases the session when the detector is collected."""
-        return None
+        self._session = None
 
     def infer(self, frame: Frame) -> list[Detection]:
         image = cv2.imdecode(np.frombuffer(frame.payload, dtype=np.uint8), cv2.IMREAD_COLOR)

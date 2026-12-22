@@ -85,7 +85,7 @@ class FourChannelRuntimeTests(unittest.TestCase):
                 runtime.close()
 
             self.assertEqual(len(sources), 4)
-            self.assertEqual(len(models), 12)
+            self.assertCountEqual([model.kind for model in models], ["objects", "ppe", "pose"])
             self.assertTrue(all(source.closed for source in sources))
             self.assertTrue(all(model.closed for model in models))
 

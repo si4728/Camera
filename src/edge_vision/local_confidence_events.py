@@ -37,6 +37,12 @@ class LocalConfidenceEvents:
         if frame.camera_id!=judgment.camera_id or frame.sequence!=judgment.frame_sequence or frame.captured_at.tzinfo is None:
             raise ValueError('local event frame identity mismatch')
         now=frame.captured_at.timestamp();results=[];active=set();fid=frame_identity(frame)
+        # A skipped PPE sample neither confirms nor clears an ongoing observation.
+        # Leaving the ROI or losing the track still interrupts persistence.
+        unsampled = set()
+        if judgment.ppe_rate_limited:
+            unsampled = {(roi, d.track_id) for d in judgment.objects if d.class_name == 'person'
+                         for roi in ((d.metadata or {}).get('roi_ids') or ['camera'])}
         with self._lock,self.store._connection() as db:
             db.execute('BEGIN IMMEDIATE')
             for p in judgment.ppe:
@@ -66,8 +72,12 @@ class LocalConfidenceEvents:
                         'confidence':score,'occurred_at':frame.captured_at.isoformat(),'metadata':metadata});last=now
                 db.execute('INSERT OR REPLACE INTO confidence_event_state VALUES(?,?,?,?,?)',(scope,signature,last,first,now))
             for row in db.execute('SELECT scope FROM confidence_event_state').fetchall():
-                if json.loads(row['scope'])[0]==frame.camera_id and row['scope'] not in active:
-                    db.execute('UPDATE confidence_event_state SET first_seen=NULL,last_seen=? WHERE scope=?',(now,row['scope']))
+                key = json.loads(row['scope'])
+                if key[0] != frame.camera_id or row['scope'] in active:
+                    continue
+                if key[3].startswith('ppe_not_worn:') and (key[1], key[2]) in unsampled:
+                    continue
+                db.execute('UPDATE confidence_event_state SET first_seen=NULL,last_seen=? WHERE scope=?',(now,row['scope']))
         return results
 
     def attach_assets(self,frame_id,assets):

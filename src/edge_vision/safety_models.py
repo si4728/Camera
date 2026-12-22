@@ -15,8 +15,8 @@ PPE_LABELS = ("belt_wear", "belt_no_wear", "hook_connected", "hook_not_connected
 
 
 class CpuPpeDetector(YoloObjectDetector):
-    def __init__(self, model_path, *, confidence, nms_threshold, input_size=640):
-        super().__init__(model_path, PPE_LABELS, confidence, nms_threshold, input_size, "rgb")
+    def __init__(self, model_path, *, confidence, nms_threshold, input_size=640, threads=4):
+        super().__init__(model_path, PPE_LABELS, confidence, nms_threshold, input_size, "rgb", threads=threads)
         metadata = self._session.get_modelmeta().custom_metadata_map
         names = ast.literal_eval(metadata.get("names", "{}"))
         if tuple(names.get(i) for i in range(8)) != PPE_LABELS or metadata.get("task") != "detect":
@@ -28,8 +28,8 @@ class CpuPpeDetector(YoloObjectDetector):
 
 
 class CpuPoseDetector(YoloObjectDetector):
-    def __init__(self, model_path, *, confidence, input_size=640):
-        super().__init__(model_path, ("person",), confidence, 0.45, input_size, "rgb")
+    def __init__(self, model_path, *, confidence, input_size=640, threads=4):
+        super().__init__(model_path, ("person",), confidence, 0.45, input_size, "rgb", threads=threads)
         metadata = self._session.get_modelmeta().custom_metadata_map
         if (metadata.get("task") != "pose" or metadata.get("end2end") != "True"
                 or ast.literal_eval(metadata.get("kpt_shape", "[]")) != [17, 3]

@@ -44,7 +44,7 @@ class Camera3Tests(unittest.TestCase):
                 self.assertTrue(all('@' in s.camera.stream_url for s in sources))
             finally:runtime.close()
             self.assertEqual(store.path.read_bytes(),before);self.assertTrue(all(s.closed for s in sources));self.assertTrue(all(m.closed for m in models))
-            self.assertEqual(len(models),9);self.assertIn('camera3',attempts)
+            self.assertCountEqual([m.kind for m in models], ['objects','ppe','pose']);self.assertIn('camera3',attempts)
             assets=list((root/'data/detection_images').rglob('*_raw.png'))
             self.assertEqual(len({p.parent.parent.name for p in assets}),2)
             paths=[Path(runtime.recorders[k].status()['segment_paths'][0]).parent.parent for k in ('camera1','camera2')]

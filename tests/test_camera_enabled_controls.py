@@ -115,10 +115,10 @@ class CameraEnabledControlsTests(unittest.TestCase):
                 wait_for(lambda:all(runtime.results.get(i) is not None for i in ('a','b')))
                 worker_b=runtime._camera_workers['b'];source_a=next(s for s in sources if s.camera.id=='a')
                 source_b=next(s for s in sources if s.camera.id=='b');recorder=runtime.recorders['a']
-                before=store._document();owned=list(runtime._camera_models['a'])
+                before=store._document();shared=list(runtime.models)
                 result=runtime.application.set_camera_enabled('a',False)
                 self.assertFalse(result['enabled']);self.assertTrue(source_a.closed)
-                self.assertTrue(all(m.closed for m in owned))
+                self.assertTrue(all(not m.closed for m in shared))
                 self.assertNotIn('a',runtime._camera_workers);self.assertNotIn('a',runtime.judgments)
                 self.assertIsNone(runtime.results.get('a'));self.assertEqual(recorder.status()['state'],'off')
                 self.assertIs(runtime._camera_workers['b'],worker_b);self.assertFalse(source_b.closed)
@@ -132,7 +132,8 @@ class CameraEnabledControlsTests(unittest.TestCase):
                 self.assertTrue(store.load_video_recording('a').enabled)
                 self.assertIs(runtime._camera_workers['b'],worker_b)
                 self.assertEqual(len([s for s in sources if s.camera.id=='a']),2)
-                self.assertEqual(len(runtime.models),6)
+                self.assertEqual(runtime.models,shared)
+                self.assertEqual(len(models),3)
             finally:runtime.close()
             self.assertTrue(all(m.closed for m in models))
 
@@ -143,7 +144,8 @@ class CameraEnabledControlsTests(unittest.TestCase):
                 for _ in range(3):
                     runtime.set_camera_enabled('a',True)
                     wait_for(lambda:runtime.results.get('a') is not None)
-                    self.assertEqual(len(runtime.workers),2);self.assertEqual(len(runtime.models),6)
+                    self.assertEqual(len(runtime.workers),2);self.assertEqual(len(runtime.models),3)
+                    self.assertEqual(len(models),3)
                     runtime.set_camera_enabled('a',False)
                     self.assertEqual(len(runtime.workers),1);self.assertEqual(len(runtime.models),3)
                 self.assertTrue(all(s.closed for s in sources if s.camera.id=='a'))
@@ -161,14 +163,14 @@ class CameraEnabledControlsTests(unittest.TestCase):
                 model_factory=lambda kind,path:Vehicles(kind) if kind=='vehicles' else Model(kind))
             try:
                 wait_for(lambda:runtime.results.get('b') is not None)
-                shared=runtime._vehicle_model
+                shared=next(m for m in models if m.kind=='vehicles')
                 runtime.set_camera_enabled('a',False)
                 self.assertFalse(shared.closed)
                 self.assertEqual(len(runtime.models),4)
                 runtime.set_camera_enabled('a',True)
-                self.assertIs(runtime._vehicle_model,shared)
+                self.assertIn(shared,runtime.models)
                 self.assertEqual(sum(m.kind=='vehicles' for m in models),1)
-                self.assertEqual(len(runtime.models),7)
+                self.assertEqual(len(runtime.models),4)
             finally:runtime.close()
             self.assertTrue(shared.closed)
 
@@ -183,24 +185,32 @@ class CameraEnabledControlsTests(unittest.TestCase):
                     self.assertEqual(store.path.read_bytes(),before)
                     self.assertEqual(runtime.application.cameras['a'].enabled,not target_enabled)
                     self.assertIs(runtime._camera_workers['b'],worker_b)
-                    self.assertEqual(len(runtime.models),6 if not target_enabled else 3)
+                    self.assertEqual(len(runtime.models),3)
+                    self.assertTrue(all(not m.closed for m in models))
                 finally:runtime.close()
 
-    def test_model_loading_failure_does_not_enable_camera_or_stop_other_stream(self):
+    def test_first_load_failure_cleans_up_and_reactivation_reuses_loaded_models(self):
         with tempfile.TemporaryDirectory() as directory:
             fail=[False]
             def factory(kind,path):
                 if fail[0] and kind=='ppe':raise RuntimeError('fixture missing model')
                 return Model(kind)
-            runtime,store,models,sources=make_runtime(directory,enabled=(False,True),model_factory=factory)
+            runtime,store,models,sources=make_runtime(directory,enabled=(False,False),model_factory=factory)
             try:
-                before=store.path.read_bytes();worker_b=runtime._camera_workers['b'];fail[0]=True
+                before=store.path.read_bytes();fail[0]=True
                 with self.assertRaises(RuntimeError):runtime.set_camera_enabled('a',True)
                 self.assertEqual(store.path.read_bytes(),before)
                 self.assertFalse(runtime.application.cameras['a'].enabled)
+                self.assertEqual(runtime.models,[])
+                self.assertTrue(models[-1].closed)
+                fail[0]=False
+                runtime.set_camera_enabled('b',True)
+                worker_b=runtime._camera_workers['b']
+                fail[0]=True
+                runtime.set_camera_enabled('a',True)
                 self.assertIs(runtime._camera_workers['b'],worker_b)
                 self.assertEqual(len(runtime.models),3)
-                self.assertTrue(models[-1].closed)
+                self.assertEqual(len(models),4)
             finally:runtime.close()
 
     def test_runtime_start_failure_rolls_back_saved_flag_and_target_resources(self):

@@ -95,6 +95,7 @@ class YoloXPersonDetector:
         nms_threshold: float = 0.45,
         input_size: int = 416,
         class_ids: dict[int,str] | None = None,
+        threads: int | None = None,
     ):
         if not model_path.exists():
             raise FileNotFoundError(model_path)
@@ -108,7 +109,8 @@ class YoloXPersonDetector:
         self.nms_threshold = nms_threshold
         self.input_size = input_size
         options = ort.SessionOptions()
-        options.intra_op_num_threads = max(1, min(4, (os_cpu_count() or 2) // 2))
+        options.intra_op_num_threads = threads or max(1, min(4, (os_cpu_count() or 2) // 2))
+        options.add_session_config_entry("session.intra_op.allow_spinning", "0")
         self._session = ort.InferenceSession(
             str(model_path), sess_options=options, providers=["CPUExecutionProvider"]
         )
@@ -235,8 +237,11 @@ class PersonDetectionWorker:
         self._thread = threading.Thread(target=self._run, name=f"person-{self.camera_id}", daemon=True)
         self._thread.start()
 
-    def stop(self, timeout: float = 5.0) -> None:
+    def request_stop(self) -> None:
         self._stop.set()
+
+    def stop(self, timeout: float = 5.0) -> None:
+        self.request_stop()
         if self._thread:
             self._thread.join(timeout)
             if self._thread.is_alive():
@@ -251,6 +256,8 @@ class PersonDetectionWorker:
                 frame = self.broker.take(timeout=0.2)
             except queue.Empty:
                 continue
+            if self._stop.is_set():
+                break
             now = time.monotonic()
             if now < next_allowed:
                 continue

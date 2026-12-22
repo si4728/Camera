@@ -170,6 +170,18 @@ class ConfidenceTests(unittest.TestCase):
             self.assertTrue(any('frame_assets' in e.metadata for e in events))
             self.assertFalse(list(root.rglob('*outbox*')))
 
+    def test_rate_limit_preserves_ppe_persistence_only_for_same_track_and_roi(self):
+        for change_roi in (False, True):
+            with self.subTest(change_roi=change_roi), tempfile.TemporaryDirectory() as directory:
+                events = LocalConfidenceEvents(ConfidencePolicy(local_events_enabled=True,
+                    event_persistence_seconds=2), Path(directory)/'events.db')
+                events.process(*sample(0))
+                f, j = sample(1, roi=not change_roi)
+                skipped = replace(j, ppe=(), ppe_rate_limited=True)
+                self.assertFalse(events.process(f, skipped))
+                result = events.process(*sample(2))
+                self.assertEqual(any(e['event_type'].startswith('ppe_') for e in result), not change_roi)
+
     def test_forklift_gate_persistence_and_known_ppe_recovery(self):
         with tempfile.TemporaryDirectory() as directory:
             e=LocalConfidenceEvents(ConfidencePolicy(local_events_enabled=True,event_persistence_seconds=1),Path(directory)/'events.db')

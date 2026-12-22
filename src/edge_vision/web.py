@@ -56,6 +56,7 @@ class WebApplication:
         self.evidence_store = evidence_store
         self.clip_recorder = clip_recorder
         self.judgment_processors=judgment_processors if judgment_processors is not None else {}
+        self.inference_scheduler = None
         self.recording_consumers=recording_consumers if recording_consumers is not None else {}
         from .confidence_policy import ConfidencePolicy
         self.confidence_policy=confidence_policy or (config_store.load_confidence_policy() if config_store is not None else ConfidencePolicy())
@@ -188,6 +189,9 @@ class WebApplication:
                         self._json(application.connection_diagnostics.snapshot(camera_id))
                 elif path == "/api/v1/health":
                     self._json([asdict(item) for item in application.supervisor.health()])
+                elif path == "/api/v1/inference":
+                    scheduler = application.inference_scheduler
+                    self._json(scheduler.status() if scheduler else {"enabled": False})
                 elif path == "/api/v1/cameras":
                     self._json([
                         {

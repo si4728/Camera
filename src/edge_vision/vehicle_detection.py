@@ -3,6 +3,7 @@ from dataclasses import dataclass,replace,asdict
 import math
 from pathlib import Path
 from .person_detection import YoloXPersonDetector
+from .inference_scheduler import SampleInterval
 
 VEHICLE_CLASS_IDS={1:'bicycle',2:'car',3:'motorcycle',5:'bus',7:'truck'}
 VEHICLE_CLASSES=tuple(VEHICLE_CLASS_IDS.values())
@@ -22,8 +23,8 @@ class VehicleDetectionConfig:
 
 
 class YoloXVehicleDetector(YoloXPersonDetector):
-    def __init__(self,model_path,confidence=.25):
-        super().__init__(Path(model_path),confidence=confidence,class_ids=VEHICLE_CLASS_IDS)
+    def __init__(self,model_path,confidence=.25,*,threads=None):
+        super().__init__(Path(model_path),confidence=confidence,class_ids=VEHICLE_CLASS_IDS,threads=threads)
         self._descriptor=replace(self._descriptor,model_id='yolox-vehicles',task='object-detection')
 
     def infer(self,frame):
@@ -41,7 +42,8 @@ class YoloXVehicleDetector(YoloXPersonDetector):
 
 
 class VehicleAugmentedDetector:
-    def __init__(self,base,vehicles):
+    def __init__(self,base,vehicles,*,max_fps=None):
+        self.interval = SampleInterval(max_fps)
         self.base=base;self.vehicles=vehicles;self.last_prediction_trace={}
         self._descriptor=replace(base.descriptor,model_id=base.descriptor.model_id+'-vehicles',
             version=base.descriptor.version+'+'+vehicles.descriptor.version,
@@ -53,8 +55,9 @@ class VehicleAugmentedDetector:
     def infer(self,frame):
         base=self.base.infer(frame)
         # Keep base classes authoritative (e.g. a custom base already handles trucks).
-        vehicle=[d for d in self.vehicles.infer(frame) if d.class_name not in self.base.descriptor.labels]
+        sampled = self.interval.due(frame)
+        vehicle=[d for d in self.vehicles.infer(frame) if d.class_name not in self.base.descriptor.labels] if sampled else []
         trace=getattr(self.base,'last_prediction_trace',{})
         self.last_prediction_trace={**trace,'supplemental_vehicles':{
-            'model':asdict(self.vehicles.descriptor),'post_nms':[asdict(d) for d in vehicle]}} if trace else {}
+            'model':asdict(self.vehicles.descriptor),'sampled':sampled,'post_nms':[asdict(d) for d in vehicle]}} if trace else {}
         return [*base,*vehicle]

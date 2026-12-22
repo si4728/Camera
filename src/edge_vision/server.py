@@ -88,6 +88,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="tile overlap ratio in [0, 1)",
     )
     parser.add_argument("--ai-fps", type=float, default=DEFAULT_AI_FPS)
+    group = parser.add_argument_group("Shared inference (config-based video judgment)")
+    group.add_argument("--inference-slots", type=int, choices=range(1, 5),
+                       help="maximum simultaneous models (default 2, or 1 below four CPUs)")
+    group.add_argument("--inference-threads", type=int,
+                       help="ONNX threads per model (auto, up to 4 by default)")
+    group.add_argument("--vehicle-max-fps", type=float, help="optional per-camera vehicle inference cap")
+    group.add_argument("--ppe-max-fps", type=float, help="optional per-camera PPE inference cap")
     parser.add_argument("--ai-frame-width", type=int, default=1280)
     parser.add_argument("--ai-frame-height", type=int, default=720)
     parser.add_argument("--risk-warning-gap", type=float, default=0.08)

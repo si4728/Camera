@@ -1,5 +1,7 @@
 # AI Edge Vision Server
 
+다채널 실행 시 객체·일반 차량·PPE·Pose 모델을 카메라 간에 공유합니다. [CPU 설정, 모니터링 및 6채널 측정 결과](docs/SHARED_INFERENCE.md)를 참고하세요.
+
 Bottom console TRUE/FALSE controls and hidden disabled camera cards: [camera enabled controls](docs/CAMERA_ENABLED_CONTROLS.md).
 
 Camera connection stages, ONVIF discovery, candidate failover and direct verification: [2026-12-03 connection implementation](docs/CAMERA_CONNECTION_STAGES.md).
